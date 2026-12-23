@@ -512,7 +512,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                             releaseOnFinish=true;interrupted="内存不足，已停止并释放模型";abort=true
                         }
                     }
-                    if(layer>0) {
+                    if(layer>0 && chunk.isEmpty()) {
                         data.update {it.copy(processed=processed,prompt=total,generated=count,speed=speed,layer=layer)}
                         return@generate !abort
                     }

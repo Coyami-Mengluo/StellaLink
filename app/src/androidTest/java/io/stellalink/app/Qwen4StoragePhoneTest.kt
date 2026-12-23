@@ -116,6 +116,34 @@ class Qwen4StoragePhoneTest {
         assertEquals(before,files())
     }
 
+    @Test fun realThinkingTextArrivesBeforeCompletionWithNoStaleLayer() {
+        val m=model()
+        session(m,KvMode.STORAGE) {id,_->
+            val prompt=ChatTemplate.forModel(m,listOf(Turn(true,"Calculate 17 times 23 and briefly verify the result.")),true)
+            val out=ByteArrayOutputStream();val started=android.os.SystemClock.elapsedRealtime()
+            val points=mutableListOf<Pair<Long,Int>>()
+            var returned=false
+            val result=Metrics(Native.generate(id,prompt.bytes,prompt.boundaries,128,0f,17) {bytes,_,_,_,_,layer->
+                if(bytes.isNotEmpty()) {
+                    assertFalse(returned)
+                    assertEquals("Text chunks are not layer-only progress",0,layer)
+                    out.write(bytes)
+                    val part=Turn(false,out.toString("UTF-8").trimEnd('\uFFFD'),thinking=true).replyParts(live=true)
+                    if(!part.complete && part.thoughtCharacters>0 && points.lastOrNull()?.second!=part.thoughtCharacters)
+                        points+=android.os.SystemClock.elapsedRealtime()-started to part.thoughtCharacters
+                }
+                true
+            })
+            returned=true
+            assertTrue("Several live reasoning text updates required",points.size>=3)
+            assertTrue("Reasoning must arrive over time, not in one final flush",points.last().first>points.first().first)
+            assertTrue(points.zipWithNext().all{(a,b)->b.second>a.second})
+            assertTrue(result.generated>3);assertTrue(result.kvStorageBytes>0)
+            Log.i("StellaLinkTest","Qwen4 live thinking timestamps_ms_chars=${points.joinToString()} generated=${result.generated} storage=${result.kvStorageBytes}")
+            Native.reset(id)
+        }
+    }
+
     @Test fun failedOpenPreservesModelAndLeavesNoScratchPath() {
         val m=model()
         val size=source.length();val time=source.lastModified();val before=files()

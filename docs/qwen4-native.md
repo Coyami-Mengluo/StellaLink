@@ -245,7 +245,7 @@ and [LAN protocol](lan.md). Publishing remains gated on those integration checks
 
 ## Release dependency verification (0.7.1)
 
-The earlier RAM-only release candidate was rebuilt offline with `:app:clean :app:assembleRelease :app:lintRelease`
+The final hybrid and live-thinking candidate was rebuilt offline with `:app:clean :app:assembleRelease :app:lintRelease`
 after removing the separate reference-runtime checkout. Native link auditing checked
 all 22 project source objects and LLD trace/map/archive extraction records, not only
 APK filenames. The only static archives were Android NDK libc++, libc++abi,
@@ -253,8 +253,13 @@ libunwind and compiler builtins; no external inference runtime or git submodule
 was linked. An independently relinked audit library was byte-identical to the
 actual unstripped release library. The APK's stripped library matched the Gradle
 output, and the other native library was AndroidX `graphics-path:1.0.1` for UI.
-The hybrid candidate must repeat the clean-build/dependency audit before
-publishing. This does not mean zero third-party code: the existing MIT quantization tables,
+The repeated hybrid audit found 49 extracted members, all from those NDK archives;
+the unstripped library and independent relink both have SHA-256
+`a8aeb016e8dee9e819bcfc69c7234ca5bcab53147cdff68bf550cdcc24178049`.
+The stripped engine inside the APK matches
+`0bb975cfa60ba6ed31320d029d3735f06b9f55601b365c7b30697d6aa68942ce`.
+Lint reported no errors and two pre-existing target-API/ChromeOS-ABI warnings.
+This does not mean zero third-party code: the existing MIT quantization tables,
 Android platform and UI dependencies remain acknowledged in NOTICE.
 
 The actual phone API route was asserted to use the `Stella Qwen4 CPU` prefix

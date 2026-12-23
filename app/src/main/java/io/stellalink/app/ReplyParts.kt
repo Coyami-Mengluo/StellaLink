@@ -2,6 +2,14 @@ package io.stellalink.app
 
 internal data class ReplyParts(val thought:String?,val body:String,val complete:Boolean)
 
+/** Live reasoning is visible unless the user explicitly hides it. Finished or
+ * restored turns default to folded, but can still be manually expanded. */
+internal fun ReplyParts.thoughtExpanded(live:Boolean,choice:Boolean?=null):Boolean =
+    thought!=null && (choice ?: (live && !complete))
+
+/** Count displayed Unicode code points, rather than splitting emoji into two. */
+internal val ReplyParts.thoughtCharacters:Int get()=thought?.let{it.codePointCount(0,it.length)} ?: 0
+
 private const val openThought="<think>"
 private const val closeThought="</think>"
 

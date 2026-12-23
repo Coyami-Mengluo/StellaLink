@@ -18,6 +18,9 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import javax.net.ssl.SSLSocket
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 
 /** Fake engine admission only. No model, user history, foreground service or LAN network required. */
 @RunWith(AndroidJUnit4::class)
@@ -142,19 +145,26 @@ class LanQueueTest {
             served.get(5,TimeUnit.SECONDS)
         }
     }
-    private fun peer(f:Fixture,request:JSONObject):Peer {
+    private fun peer(f:Fixture,request:JSONObject,tls:Boolean=false):Peer {
         val loop=InetAddress.getByName("127.0.0.1")
-        val listener=ServerSocket(0,1,loop)
-        val client=Socket()
+        val cert=if(tls) HeldCertificate.Builder().commonName("Queue fixture").addSubjectAlternativeName("127.0.0.1").build() else null
+        val serverTls=cert?.let {HandshakeCertificates.Builder().heldCertificate(it).build()}
+        val clientTls=cert?.let {HandshakeCertificates.Builder().addTrustedCertificate(it.certificate).build()}
+        val listener=serverTls?.sslContext()?.serverSocketFactory?.createServerSocket(0,1,loop) ?: ServerSocket(0,1,loop)
+        val client=clientTls?.sslSocketFactory()?.createSocket() ?: Socket()
         try {
             client.soTimeout=5000;client.connect(InetSocketAddress(loop,listener.localPort),2000)
             val server=listener.accept()
             val served=FutureTask<Unit>{server.use {socket->
                 // LanHttp permits IOException on a gone peer, including an attempt
                 // to write the queued-cancellation error after real disconnection.
-                try {LanHttp(f.host,socket).serve()} catch(_:java.io.IOException){}
+                try {if(socket is SSLSocket) socket.startHandshake();LanHttp(f.host,socket).serve()} catch(_:java.io.IOException){}
             }}
             thread(name="Queue-test-loopback",isDaemon=true){served.run()}
+            if(client is SSLSocket) {
+                client.sslParameters=client.sslParameters.apply{endpointIdentificationAlgorithm="HTTPS"}
+                client.startHandshake()
+            }
             val bytes=request.toString().toByteArray()
             val head="POST /v1/chat/completions HTTP/1.1\r\nHost: ${f.host.authority}\r\n"+
                 "Authorization: Bearer ${f.host.secret()}\r\nContent-Type: application/json\r\n"+
@@ -163,6 +173,43 @@ class LanQueueTest {
             return Peer(client,served)
         } catch(e:Throwable) {client.close();throw e}
         finally {listener.close()}
+    }
+
+    private fun rawError(raw:String,status:Int,code:String) {
+        assertTrue(raw.take(120),raw.startsWith("HTTP/1.1 $status "))
+        assertFalse(raw.contains("HTTP/1.1 200"));assertFalse(raw.contains("text/event-stream"))
+        assertEquals(code,JSONObject(raw.substringAfter("\r\n\r\n")).getJSONObject("error").getString("code"))
+    }
+
+    @Test fun queuedTlsSseCloseIs503BeforeAny200()=Fixture(app).use {f->
+        val first=f.active()
+        peer(f,body(true),tls=true).use {p->
+            waitFor("TLS SSE not queued"){f.host.queuedCount==1}
+            f.host.close()
+            rawError(p.all(),503,"unavailable")
+            assertTrue(f.admissions.isEmpty());assertEquals(0,f.host.queuedCount)
+        }
+        f.complete(first)
+    }
+
+    @Test fun queuedTlsSseTimeoutIsRaw429WithoutRetry()=Fixture(app,500).use {f->
+        val first=f.active()
+        peer(f,body(true),tls=true).use {p->
+            waitFor("TLS SSE not queued"){f.host.queuedCount==1}
+            val raw=p.all();rawError(raw,429,"engine_busy")
+            assertTrue(raw.contains("Retry-After: 2",true))
+            assertTrue(f.admissions.isEmpty());assertEquals(0,f.host.queuedCount)
+        }
+        f.complete(first)
+    }
+
+    @Test fun fullTlsQueueIsRaw429WithoutRetry()=Fixture(app).use {f->
+        val first=f.active();val waiting=List(4){f.call()}
+        val tasks=waiting.mapIndexed{i,c->pending(f,c,i+1)}
+        peer(f,body(true),tls=true).use {p->rawError(p.all(),429,"engine_busy")}
+        assertEquals(4,f.host.queuedCount);assertTrue(f.admissions.isEmpty())
+        f.host.close();tasks.forEach{rejected(result(it),503,"unavailable")}
+        f.complete(first)
     }
 
     @Test fun realQueuedPeerDisconnectImmediatelyReleasesSlot()=Fixture(app).use {f->

@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -243,7 +244,8 @@ import androidx.compose.ui.unit.sp
                         }
                     }
                 } else {
-                    Answer(turn,index==chat.turns.lastIndex && state.streaming)
+                    val active=index==chat.turns.lastIndex && state.streaming
+                    Answer(turn,active,if(active) state.generationStart else 0L)
                 }
             }
         }
@@ -300,20 +302,23 @@ internal fun readerCuts(text:String):IntArray {
     }
 }
 
-@Composable private fun Answer(turn:Turn,live:Boolean) {
+@Composable private fun Answer(turn:Turn,live:Boolean,generation:Long) {
     val context=LocalContext.current
+    // A null choice follows the live default; an explicit choice survives every
+    // streamed token. A new generation or the finished/history view starts fresh.
+    var thoughtChoice by rememberSaveable(generation) {mutableStateOf<Boolean?>(null)}
     Column(Modifier.fillMaxWidth()) {
         val parts=remember(turn,live){turn.replyParts(live)}
         val inner=parts.thought
         if(inner!=null && turn.text.isNotBlank()) {
-            var expanded by remember {mutableStateOf(false)}
-            TextButton(onClick={expanded=!expanded}) {
-                Text(when {
-                    expanded -> "收起思考过程"
-                    !parts.complete && live -> "正在思考…"
-                    !parts.complete -> "查看未完成的思考"
-                    else -> "查看思考过程"
-                })
+            val expanded=parts.thoughtExpanded(live,thoughtChoice)
+            val label=when {
+                !parts.complete && live -> "正在思考"
+                !parts.complete -> "未完成的思考"
+                else -> "思考过程"
+            }
+            TextButton(onClick={thoughtChoice=!expanded}) {
+                Text("$label · ${parts.thoughtCharacters} 字符 · ${if(expanded) "收起" else "展开"}")
                 Symbol(if(expanded) Mark.Down else Mark.Right,palette.primary,16.dp)
             }
             if(expanded && inner.isNotEmpty()) {

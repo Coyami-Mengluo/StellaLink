@@ -42,6 +42,43 @@ class PhoneTest {
         assertEquals("a",Turn(false,"隐式</think>a",thinking=true).replyParts().body)
     }
 
+    @Test fun activeReasoningDefaultsOpenAndManualCollapseSurvivesStreaming() {
+        val turn=Turn(false,"<think>思考",thinking=true)
+        val first=turn.replyParts(live=true)
+        assertTrue(first.thoughtExpanded(live=true))
+        assertEquals(2,first.thoughtCharacters)
+        var choice:Boolean?=false // User folded the live reasoning.
+        val next=turn.copy(text="<think>思考🙂更多").replyParts(live=true)
+        assertFalse(next.thoughtExpanded(live=true,choice=choice))
+        assertEquals(5,next.thoughtCharacters)
+        choice=true // Manual expansion is equally sticky.
+        assertTrue(next.thoughtExpanded(live=true,choice=choice))
+        val completed=turn.copy(text="<think>思考🙂更多</think>答案").replyParts(live=true)
+        assertFalse(completed.thoughtExpanded(live=true))
+        assertTrue(completed.thoughtExpanded(live=true,choice=choice))
+        assertEquals("答案",completed.body)
+        assertFalse(completed.thoughtExpanded(live=false))
+        assertFalse(next.thoughtExpanded(live=false)) // Restored unfinished turn.
+        assertTrue(next.thoughtExpanded(live=false,choice=true))
+    }
+
+    @Test fun reasoningVisibilityHandlesPartialTagsAndLongLivePreview() {
+        val partial=Turn(false,"<thi",thinking=true).replyParts(live=true)
+        assertTrue(partial.thoughtExpanded(live=true))
+        assertEquals(0,partial.thoughtCharacters)
+        val longText="计算🙂".repeat(1800)
+        val parts=Turn(false,"<think>$longText</thi",thinking=true).replyParts(live=true)
+        assertEquals(longText,parts.thought)
+        assertEquals(5400,parts.thoughtCharacters)
+        assertTrue(parts.thoughtExpanded(live=true))
+        assertFalse(parts.thoughtExpanded(live=true,choice=false))
+        val cuts=readerCuts(requireNotNull(parts.thought))
+        assertEquals(longText,(0 until cuts.size-1).joinToString(""){longText.substring(cuts[it],cuts[it+1])})
+        val empty=Turn(false,"<think></think>答案",thinking=true).replyParts(live=true)
+        assertFalse(empty.thoughtExpanded(live=true));assertEquals(0,empty.thoughtCharacters)
+        assertEquals("答案",empty.body)
+    }
+
     @Test fun longMessageReaderPreservesText() {
         val input="月".repeat(1399)+"🌙"+"\n".repeat(608)+"普通文字🙂".repeat(5000)
         val cuts=readerCuts(input)

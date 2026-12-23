@@ -540,15 +540,15 @@ class LanPhoneTest {
         try {
             assertTrue(first.getInputStream().bufferedReader().readLine().contains("200 OK"))
             repeat(4) {index->
-                queued+=c.begin(c.chat("Reply exactly OK.").toString())
+                queued+=c.begin(c.chat("Reply exactly OK.",true).toString())
                 waitFor{LanService.live.get()?.queuedCount==index+1}
             }
-            val rejected=JSONObject(c.request(429,c.chat("Reply exactly OK.").toString()))
+            val rejected=JSONObject(c.request(429,c.chat("Reply exactly OK.",true).toString()))
             assertEquals("engine_busy",rejected.getJSONObject("error").getString("code"))
             c.request(200)
             queued.removeAt(1).close()
             waitFor{LanService.live.get()?.queuedCount==3}
-            queued+=c.begin(c.chat("Reply exactly OK.").toString())
+            queued+=c.begin(c.chat("Reply exactly OK.",true).toString())
             waitFor{LanService.live.get()?.queuedCount==4}
             assertEquals(0,studio.lan.state.value.completed)
             runner.runOnMainSync {studio.unload()}

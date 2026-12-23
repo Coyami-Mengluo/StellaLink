@@ -540,6 +540,9 @@ struct TextEngine::Impl {
         }
         prefix.insert(prefix.end(), tokens.begin(), tokens.end());
         usage.kvStorageBytes = kv->stats().allocated;
+        // Layer progress belongs only to an in-flight forward pass. Text emission
+        // happens afterwards; a stale final layer must not hide streamed output.
+        usage.layer = 0;
     }
     void clear() {
         kv->reset();
