@@ -53,7 +53,9 @@ struct Layout {
     }
     uint64_t workspaceBytes() const;
     uint64_t dynamicBytes(int capacity) const {
-        return uint64_t(4) * capacity + uint64_t(8) * (capacity / poolSize());
+        // Prefix, encoded-input and latency vectors are context-proportional too;
+        // include capacity growth rather than hiding them in fixed IO scratch.
+        return uint64_t(32) * capacity + uint64_t(8) * (capacity / poolSize());
     }
     std::array<int64_t, 25> fields() const;
 };
