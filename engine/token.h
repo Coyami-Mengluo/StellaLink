@@ -19,6 +19,11 @@ class Tokenizer {
     std::vector<std::string> spellings;
     std::unordered_map<std::string_view,int> symbols;
     bool prefixSpace=false;
+    bool rankBpe=false;
+    std::unordered_map<std::string_view,int> byteRanks;
+    size_t maxRankBytes=0;
+    void prepareRankBpe(const VocabData &data);
+    void rankPiece(Bytes text,std::vector<int> &out) const;
     void prepareSpm(VocabData data);
     void spmPiece(Bytes text,bool first,std::vector<int> &out) const;
     int eos;

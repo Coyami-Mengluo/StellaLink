@@ -98,8 +98,8 @@ struct Layer {
 };
 // Explicit codes are persisted in the Android model library.
 enum class Chat : int { Qwen=0, ChatML=1, Llama3=2, Gemma=3, Phi=4, Inst=5,
-                        Zephyr=6, Plain=7, Distill=8, Deep=9 };
-enum class Split : int { Qwen=0, Llama=1, Gpt=2, Spm=3, Deep=4, Smol=5 };
+                        Zephyr=6, Plain=7, Distill=8, Deep=9, Qwen4=10 };
+enum class Split : int { Qwen=0, Llama=1, Gpt=2, Spm=3, Deep=4, Smol=5, Qwen4=6 };
 struct VocabData {
     std::vector<std::string> tokens, merges;
     Floats scores;

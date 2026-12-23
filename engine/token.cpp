@@ -34,6 +34,12 @@ Tokenizer::Tokenizer(VocabData data):controls(7,-1),eos(data.eos) {
         if(stop) stops.push_back(controls[i]);
     };
     switch(data.chat) {
+        case Chat::Qwen4:
+            controls.resize(8,-1);
+            set(0,"<|im_start|>",true);set(1,"<|im_end|>",true);
+            set(2,"<think>");set(3,"</think>");
+            set(6,"<tool_call>");set(7,"</tool_call>");
+            break;
         case Chat::Deep:
         case Chat::Distill:
             set(0,"<｜User｜>",true);set(1,"<｜Assistant｜>",true);
@@ -60,6 +66,11 @@ Tokenizer::Tokenizer(VocabData data):controls(7,-1),eos(data.eos) {
     }
     for(auto token:{"<|endoftext|>","<|end_of_text|>","<|eom_id|>","</s>","<eos>","<｜end▁of▁sentence｜>"})
         if(int id=optional(token);id>=0) stops.push_back(id);
+    if(data.split==Split::Qwen4) {
+        check(data.chat==Chat::Qwen4,"Qwen4 分词需要对应控制词元协议");
+        prepareRankBpe(data);
+        return;
+    }
     // Non-role added tokens used by the official tool templates. The Kotlin
     // splitter isolates these exact spans; a literal role marker is still ordinary text.
     for(auto token:{"<tool_call>","</tool_call>","<tool_response>","</tool_response>","｜DSML｜"})
@@ -120,6 +131,87 @@ Tokenizer::Tokenizer(VocabData data):controls(7,-1),eos(data.eos) {
         if(std::find(controls.begin(),controls.end(),target)!=controls.end()) continue;
         ranks.emplace(pairKey(symbol(left),symbol(right)),Merge{int(i),target});
     }
+}
+
+// Qwen4's tiktoken ranks are the normal vocabulary IDs. A full regex piece
+// may have a token despite not being reproducible through pair merges
+// (ignore_merges); otherwise join the lowest-ranked adjacent byte sequence.
+// No external tokenizer runtime and no synthetic merge-list reconstruction.
+void Tokenizer::prepareRankBpe(const VocabData &data) {
+    check(data.kinds.size()==data.tokens.size(),"Qwen4 缺少完整词元类型表");
+    rankBpe=true;
+    std::array<int,512> back;
+    back.fill(-1);
+    int next=256;
+    for(int b=0;b<256;b++) {
+        int cp=(b>=33 && b<=126)||(b>=161 && b<=172)||b>=174 ? b : next++;
+        back[cp]=b;
+    }
+    pieces.resize(data.tokens.size());
+    initial.fill(-1);
+    // Resize before publishing string_views; never mutate these strings later.
+    for(size_t i=0;i<data.tokens.size();i++) {
+        const auto &encoded=data.tokens[i];
+        if(data.kinds[i]!=1) {pieces[i]=encoded;continue;}
+        std::string raw;
+        raw.reserve(encoded.size());
+        for(size_t at=0;at<encoded.size();) {
+            unsigned cp=byte(encoded[at++]);
+            if(cp>=128) {
+                check(cp>=0xc2 && cp<=0xdf && at<encoded.size(),"Qwen4 字节词表编码无效");
+                unsigned second=byte(encoded[at++]);
+                check((second&192)==128,"Qwen4 字节词表 UTF-8 无效");
+                cp=((cp&31)<<6)|(second&63);
+            }
+            check(cp<512 && back[cp]>=0,"Qwen4 词元不在 GPT 字节字母表中");
+            raw.push_back(char(back[cp]));
+        }
+        check(!raw.empty() && raw.size()<=(2u<<20),"Qwen4 词元长度异常");
+        pieces[i]=std::move(raw);
+    }
+    byteRanks.reserve(pieces.size());
+    for(size_t i=0;i<pieces.size();i++) if(data.kinds[i]==1) {
+        check(std::find(controls.begin(),controls.end(),int(i))==controls.end(),"控制词元被标为普通词元");
+        check(byteRanks.emplace(pieces[i],int(i)).second,"Qwen4 普通词元重复");
+        if(pieces[i].size()==1) initial[byte(pieces[i][0])]=int(i);
+        maxRankBytes=std::max(maxRankBytes,pieces[i].size());
+    }
+    for(auto id:initial) check(id>=0,"Qwen4 缺少后备字节词元");
+}
+
+void Tokenizer::rankPiece(Bytes text,std::vector<int> &out) const {
+    const std::string_view raw(reinterpret_cast<const char*>(text.data()),text.size());
+    auto direct=byteRanks.find(raw);
+    if(direct!=byteRanks.end()) {out.push_back(direct->second);return;}
+    struct Node {int end,prev,next,id;};
+    struct Join {
+        int rank,left,right,end;
+        bool operator<(const Join &b) const {return rank!=b.rank ? rank>b.rank : left>b.left;}
+    };
+    std::vector<Node> nodes(raw.size());
+    std::priority_queue<Join> work;
+    auto visit=[&](int left) {
+        if(left<0) return;
+        int right=nodes[left].next;
+        if(right>=int(nodes.size())) return;
+        int end=nodes[right].end;
+        if(size_t(end-left)>maxRankBytes) return;
+        auto found=byteRanks.find(raw.substr(left,end-left));
+        if(found!=byteRanks.end()) work.push({found->second,left,right,end});
+    };
+    for(int i=0;i<int(nodes.size());i++) {
+        nodes[i]={i+1,i-1,i+1,initial[byte(raw[i])]};visit(i-1);
+    }
+    while(!work.empty()) {
+        const auto candidate=work.top();work.pop();
+        auto &left=nodes[candidate.left];auto &right=nodes[candidate.right];
+        // Reject stale joins after either side was consumed or extended.
+        if(left.id<0 || right.id<0 || left.next!=candidate.right || right.end!=candidate.end) continue;
+        left.end=right.end;left.next=right.next;left.id=candidate.rank;right.id=-1;
+        if(left.next<int(nodes.size())) nodes[left.next].prev=candidate.left;
+        visit(left.prev);visit(candidate.left);
+    }
+    for(int at=0;at<int(nodes.size());at=nodes[at].next) out.push_back(nodes[at].id);
 }
 void Tokenizer::prepareSpm(VocabData data) {
     // SentencePiece BPE scores rank adjacent Unicode symbols. The original
@@ -266,7 +358,10 @@ std::vector<int> Tokenizer::encode(Bytes text,std::span<const int> ends) const {
             ids.push_back(controls[-cut-1]);
         } else {
             check(size_t(cut)>off && size_t(cut)<=text.size(),"分词位置无效");
-            if(!spmScores.empty()) spmPiece(text.subspan(off,cut-off),off==0,ids);
+            if(rankBpe) {
+                check(cut-off<=(2u<<20),"单个分词段过长，请分段发送");
+                rankPiece(text.subspan(off,cut-off),ids);
+            } else if(!spmScores.empty()) spmPiece(text.subspan(off,cut-off),off==0,ids);
             else {
                 check(cut-off<=(2u<<20),"单个分词段过长，请分段发送");
                 auto raw=text.subspan(off,cut-off);
