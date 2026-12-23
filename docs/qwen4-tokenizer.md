@@ -10,4 +10,6 @@
 
 2026-12-23 手机组件验证：实际 UD-IQ1_M 模型词表共 248320 项，其中 248044 普通词元。`engine/token_probe.cpp` 与自研 `token.cpp` 独立交叉编译后，在手机对 601 例、27727 个 token ID 逐一比对，全部一致。覆盖中英文、组合标记、emoji、空白、数字、MCP 风格名称、工具 XML、普通文字中的控制标记及显式模板控制。已知短文本 `The quick brown fox` 对应 `[760,3841,13477,37550]`。
 
+在同一真实 Android 手机上，600 例 Unicode 正则切段与 Python regex 黄金夹具逐段一致；并行保留官方完整消息模板、旧 400 复现、新边界与其他家族工具解析，共 14 个仪器测试通过。Android 默认使用 Unicode 字符类，不传其不支持的 Java SE `UNICODE_CHARACTER_CLASS` 标志。生产预分词逐段写出并使用紧凑 IntArray，避免一次建立大型子串列表。
+
 以上是分词组件验证，不等于整模推理或 Agent 端到端通过。最终发布还需自研 Qwen4 模型算子与原生 OpenAI JSON/SSE 闭环测试。

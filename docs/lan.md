@@ -122,7 +122,7 @@ OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需
 | --- | --- |
 | Qwen3 / Qwen2.5 | system 中 tools，assistant 中 `<tool_call>{"name":…, "arguments":{…}}</tool_call>`，连续工具结果合并为 user 中多个 tool_response |
 | Qwen3.5 / MoE | 同样有 tools / tool_call / tool_response，但调用内部是 `<function=…>` 和 `<parameter=…>`，**不是 Qwen3 的 JSON 内文**；按 schema 区分字符串和其他 JSON 类型 |
-| Qwen4 / qwen4exp | 专用编码器：首条 system 含 reasoning effort 和 tools，紧凑 `<think></think>`，XML function/parameter 调用无额外分隔；结果使用独立 **tool 角色**，不沿用 Qwen3.5 的 user/tool_response。正文整体交给 Qwen4 tokenizer，控制词元与用户文本分开。引擎与真机验证状态见 phone.md |
+| Qwen4 / qwen4exp | 专用编码器：首条 system 含 reasoning effort 和 tools，紧凑 `<think></think>`，XML function/parameter 调用无额外分隔；结果使用独立 **tool 角色**，不沿用 Qwen3.5 的 user/tool_response。正文按官方 Unicode 正则预分词后交给自研字节 rank BPE，控制词元与用户文本分开。引擎与真机验证状态见 phone.md |
 | DeepSeek V4.1 | 原生 `｜DSML｜ calls/invoke/parameter`，string 属性区分文本与 JSON；结果为 tool_result，system 使用模型控制词元 |
 | Llama 3 系列 | Meta JSON 模式 `{"name":…, "parameters":{…}}`，结果角色 ipython；不启用 Python 执行。不同尺寸/微调版能力不等 |
 | 其他已支持文本架构 | 保留家族聊天模板，加入明确的通用文本工具协议；不声称有原生工具训练支持 |

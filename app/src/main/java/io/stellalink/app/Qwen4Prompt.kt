@@ -3,24 +3,53 @@ package io.stellalink.app
 import java.io.ByteArrayOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.regex.Pattern
 
 /** Text-only Qwen4 protocol, based on Qwen/Qwen4-35B-A3B/encoding_qwen4.py.
- * Plain data is passed whole to the upstream tokenizer with parse_special=false.
+ * Data is split by the official Unicode regex and passed to StellaLink's own
+ * byte-rank BPE. No special-looking data is promoted to a control token.
  * Only trusted template controls use negative boundaries. In particular, neither
  * user content nor a tool argument can synthesize a role/control token.
  */
 internal object Qwen4Prompt {
     private const val MAX_BYTES=16*1024*1024
+    private class Cuts {
+        private var values=IntArray(256)
+        private var count=0
+        operator fun plusAssign(value:Int) {
+            require(count<(4 shl 20)) {"文字分段过多，请缩短输入"}
+            if(count==values.size) values=values.copyOf(values.size*2)
+            values[count++]=value
+        }
+        fun toIntArray()=values.copyOf(count)
+    }
+    // Qwen4 uses combining marks (M), unlike the older Qwen2 pre-tokenizer.
+    // Android Pattern already uses Unicode character classes for \s. Do not pass
+    // Java SE's UNICODE_CHARACTER_CLASS flag: Android explicitly rejects it.
+    private val pattern=Pattern.compile(
+        """(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+""")
+    private fun eachPart(value:String,emit:(String)->Unit) {
+        val match=pattern.matcher(value)
+        var at=0
+        while(match.find()) {
+            check(match.start()==at) {"Qwen4 预分词有未覆盖字符"}
+            emit(match.group());at=match.end()
+        }
+        check(at==value.length) {"Qwen4 预分词未完成"}
+    }
+    internal fun parts(value:String)=buildList{eachPart(value){add(it)}}
     fun encode(messages:List<ApiMessage>,systems:List<String>,thinking:Boolean,
                tools:ToolPolicy=ToolPolicy.NONE):Prompt {
         require(messages.isNotEmpty() && messages.last().role!="assistant") {"需要用户消息或工具结果"}
         val bytes=ByteArrayOutputStream()
-        val cuts=ArrayList<Int>()
+        val cuts=Cuts()
         fun plain(value:String) {
             if(value.isEmpty()) return
-            val raw=value.toByteArray(Charsets.UTF_8)
-            require(bytes.size().toLong()+raw.size<=MAX_BYTES) {"对话文本超过 16 MiB，请新建对话"}
-            bytes.write(raw);cuts+=bytes.size()
+            eachPart(value) {part->
+                val raw=part.toByteArray(Charsets.UTF_8)
+                require(bytes.size().toLong()+raw.size<=MAX_BYTES) {"对话文本超过 16 MiB，请新建对话"}
+                bytes.write(raw);cuts+=bytes.size()
+            }
         }
         fun control(id:Int) {cuts+=id}
         fun start(role:String) {control(-1);plain(role+"\n")}

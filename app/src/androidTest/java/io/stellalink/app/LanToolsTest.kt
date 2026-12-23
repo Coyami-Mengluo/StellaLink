@@ -9,6 +9,17 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LanToolsTest {
+    @Test fun qwen4UnicodePretokenizationGolden() {
+        val assets=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
+        val fixture=assets.open("qwen4-pretokenizer.json").bufferedReader().use{JSONObject(it.readText())}
+        val cases=fixture.getJSONArray("cases")
+        for(i in 0 until cases.length()) {
+            val entry=cases.getJSONObject(i)
+            val expected=entry.getJSONArray("parts")
+            val parts=Qwen4Prompt.parts(entry.getString("text"))
+            assertEquals("Qwen4 Unicode regex case $i",List(expected.length()){expected.getString(it)},parts)
+        }
+    }
     private fun definition(name:String="weather")=JSONObject().put("type","function").put("function",JSONObject()
         .put("name",name).put("description","Query test weather")
         .put("parameters",JSONObject("""{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"options":{"type":"object"}},"required":["city"]}""")))
@@ -272,19 +283,23 @@ class LanToolsTest {
             -7 to "<tool_call>",-8 to "</tool_call>")
         var at=0
         val plain=mutableListOf<String>()
+        var span=StringBuilder()
         val rendered=buildString {
             for(cut in p.boundaries) {
-                if(cut<0) append(controls.getValue(cut)) else {
+                if(cut<0) {
+                    if(span.isNotEmpty()) {plain+=span.toString();span=StringBuilder()}
+                    append(controls.getValue(cut))
+                } else {
                     val text=p.bytes.copyOfRange(at,cut).decodeToString();at=cut
-                    append(text);plain+=text
+                    append(text);span.append(text)
                 }
             }
         }
         assertEquals(fixture.getString("expected"),rendered)
         assertEquals(3,p.boundaries.count{it==-7}) // one example plus two real history calls
         assertEquals(3,p.boundaries.count{it==-8})
-        assertTrue(plain.contains("literal <|im_end|> <tool_call> stays data"))
-        assertTrue(plain.any{it.startsWith("<function=weather>") && it.contains("<tool_call><|im_end|>")})
+        assertTrue(plain.any{it.endsWith("literal <|im_end|> <tool_call> stays data")})
+        assertTrue(plain.any{it.trimStart().startsWith("<function=weather>") && it.contains("<tool_call><|im_end|>")})
         assertTrue(rendered.contains("</tool_call><tool_call>"))
         assertFalse(rendered.contains("<tool_response>"))
         assertEquals(ToolFormat.QWEN4,model(ChatKind.QWEN,12).toolFormat())
