@@ -60,6 +60,18 @@ def main():
     multi_tool = json.loads(json.dumps(fixture["request"]))
     multi_tool["messages"][-1]["content"] = parts("we", "ather", "!</tool_call>")
     requests.append(multi_tool)
+    slash_tool = json.loads(json.dumps(fixture["request"]))
+    name = "mcp.weather/lookup:current.v1"
+    for definition in slash_tool["tools"]:
+        definition["function"]["name"] = name
+        definition["function"]["description"] = '中文 / URL https://example.invalid/a/b; literal \\/; "quoted"\n\t\b\f\r\u0001'
+        definition["function"]["parameters"]["properties"]["path/key"] = {
+            "type": "string", "description": "a\\/b", "$ref": "#/$defs/Paths"}
+        definition["function"]["parameters"]["$defs"] = {"Paths": {"type": "string"}}
+    for message in slash_tool["messages"]:
+        for call in message.get("tool_calls", []):
+            call["function"]["name"] = name
+    requests.append(slash_tool)
     controls = re.compile("(" + "|".join(re.escape(x) for x in CONTROLS) + ")")
     tests, cases = [], []
     for request in requests:

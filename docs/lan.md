@@ -133,6 +133,8 @@ OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需
 
 Qwen4 保留文本 `content[]` 各片段的官方分词边界，包含 system、assistant 和 tool 历史；其它模型维持既有的纯文本拼接行为。Qwen3.5 / Qwen4 的 XML 工具输出若在参数值内包含字面 `</tool_call>` 等结束标记，当前文本流接口无法无损区分它与结构边界，可能安全退回普通文本；required 请求此时会失败，而非执行不完整调用。不要将任意含保留分隔符的参数值视为已经验证兼容。
 
+工具定义的 JSON 文本保留 MCP 函数名中的斜线，反斜线与控制字符仍按 JSON 规则转义；Qwen4 与官方编码器的完整提示词和分词黄金数据对齐。服务不会将拼错或转义错误的函数名偷偷映射到允许列表。
+
 复杂 Agent 真机夹具验证的是深层多工具 **Schema 载荷**、扩展字段和两轮闭环；模型实际返回的是 `city` 字符串参数，并非对每一种嵌套参数值或外部 Agent 框架的完整测试。
 
 ### 最小 Python 闭环

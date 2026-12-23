@@ -9,6 +9,20 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LanToolsTest {
+    @Test fun promptJsonPreservesMcpNamesAndLiteralBackslashes() {
+        val name="mcp.weather/lookup:current.v1"
+        val value="a\\/b 中文 \"quoted\"\n\t\b\u000c\r\u0001"
+        val source=JSONObject().put("path/key",value).put("name",name)
+        val encoded=ToolJson.encode(source)
+        assertTrue(encoded.contains(name))
+        assertEquals(value,JSONObject(encoded).getString("path/key"))
+        assertEquals(name,JSONObject(encoded).getString("name"))
+        for(format in listOf(ToolFormat.QWEN35,ToolFormat.DEEP,ToolFormat.QWEN)) {
+            val request=parse(JSONObject().put("model","Q").put("tools",JSONArray().put(definition(name)))
+                .put("messages",JSONArray().put(JSONObject().put("role","user").put("content","weather?"))))
+            assertTrue("Unescaped MCP name in $format",ToolPrompt.prepare(request,format).first.contains(name))
+        }
+    }
     @Test fun qwen4FullOfficialPromptBoundaries() {
         val assets=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
         val fixture=assets.open("qwen4-template-parts.json").bufferedReader().use{JSONObject(it.readText())}

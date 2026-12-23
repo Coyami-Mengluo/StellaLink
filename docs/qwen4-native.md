@@ -138,3 +138,20 @@ matrix path. Trace generation always executes the same native graph.
 LAN JSON/SSE tool round trips, client disconnect/cancellation, credential
 rotation and old-model regressions are recorded separately in [phone tests](phone.md)
 and [LAN protocol](lan.md). Publishing remains gated on those integration checks.
+
+## Release dependency verification (0.7.1)
+
+The release was rebuilt offline with `:app:clean :app:assembleRelease :app:lintRelease`
+after removing the separate reference-runtime checkout. Native link auditing checked
+all 22 project source objects and LLD trace/map/archive extraction records, not only
+APK filenames. The only static archives were Android NDK libc++, libc++abi,
+libunwind and compiler builtins; no external inference runtime or git submodule
+was linked. An independently relinked audit library was byte-identical to the
+actual unstripped release library. The APK's stripped library matched the Gradle
+output, and the other native library was AndroidX `graphics-path:1.0.1` for UI.
+This does not mean zero third-party code: the existing MIT quantization tables,
+Android platform and UI dependencies remain acknowledged in NOTICE.
+
+The actual phone API route was asserted as `Stella Qwen4 CPU / CPU · DotProd /
+native HC+QSA+PLE (no MTP)`, obtained from the C++ session through JNI.
+Reference-engine first-token timings are not reported as StellaLink performance.

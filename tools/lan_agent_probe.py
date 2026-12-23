@@ -57,6 +57,8 @@ def agent(ticket: dict, complex_request: bool = False) -> None:
                          f"Call {expected} for Paris with only the city argument. Then report its temperature and observation code. Do not guess."}]
 
             def request(choice):
+                print("SDK request", "SSE" if streaming else "JSON", "choice="+choice,
+                      "messages="+str(len(messages)), flush=True)
                 kwargs = dict(model=ticket["model"], messages=messages, tools=tools, tool_choice=choice,
                               temperature=0, max_tokens=256, stream=streaming)
                 if not streaming:
@@ -127,11 +129,27 @@ def main() -> int:
             prefix = b"INSTRUMENTATION_STATUS: ephemeral="
             if line.startswith(prefix) and not connected:
                 try:
+                    if args.isolated:
+                        # MIUI may keep the no-Activity instrumentation process behind the launcher.
+                        # Bring only the disposable test package forward before a timed model request.
+                        subprocess.run([args.adb, "-d", "shell", "am", "start", "-n",
+                                        package + "/io.stellalink.app.MainActivity"],
+                                       capture_output=True, check=True, timeout=20)
                     agent(json.loads(base64.b64decode(line[len(prefix):].strip(), validate=True)), args.complex)
                     connected = True
                 except Exception as error:
                     # Never echo API errors/request objects that may carry pairing material.
                     print("Client error:", type(error).__name__, flush=True)
+                    code = getattr(error, "code", None)
+                    if code in {"tool_choice_not_satisfied", "parallel_tool_calls_not_satisfied",
+                                "too_many_tool_calls", "unavailable", "generation_failed", "inference_error",
+                                "server_error", "reset_failed", "device_busy", "client_too_slow"}:
+                        print("Server error code:", code, flush=True)
+                    if args.isolated:
+                        subprocess.run([args.adb, "-d", "shell", "am", "force-stop", package],
+                                       capture_output=True, timeout=20)
+                    proc.terminate()
+                    break
             if line.strip() == b"INSTRUMENTATION_STATUS_CODE: 0":
                 verified = True
         code = proc.wait()

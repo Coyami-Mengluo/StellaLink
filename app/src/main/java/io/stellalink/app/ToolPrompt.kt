@@ -22,7 +22,7 @@ internal object ToolPrompt {
                 append("# Tools\n\nAvailable function definitions:\n")
                 if(format!=ToolFormat.DEEP) append("<tools>\n")
                 policy.definitions.filter {policy.selected==null || it.getJSONObject("function").opt("name")==policy.selected}
-                    .forEach {append(if(format==ToolFormat.DEEP) it.getJSONObject("function") else it).append('\n')}
+                    .forEach {append(ToolJson.encode(if(format==ToolFormat.DEEP) it.getJSONObject("function") else it)).append('\n')}
                 if(format!=ToolFormat.DEEP) append("</tools>")
                 append("\n\n")
                 append(when(format) {

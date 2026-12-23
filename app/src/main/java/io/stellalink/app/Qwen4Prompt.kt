@@ -1,7 +1,6 @@
 package io.stellalink.app
 
 import java.io.ByteArrayOutputStream
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.regex.Pattern
 
@@ -124,13 +123,6 @@ internal object Qwen4Prompt {
         return Prompt(bytes.toByteArray(),cuts.toIntArray())
     }
 
-    // Match the official encoder's json.dumps(ensure_ascii=False) whitespace.
-    // This is serialization only: schemas and $refs are never executed/resolved.
-    private fun jsonText(value:Any?):String=when(value) {
-        null,JSONObject.NULL -> "null"
-        is JSONObject -> value.keys().asSequence().joinToString(", ","{","}") {JSONObject.quote(it)+": "+jsonText(value.get(it))}
-        is JSONArray -> (0 until value.length()).joinToString(", ","[","]") {jsonText(value.get(it))}
-        is String -> JSONObject.quote(value)
-        else -> value.toString()
-    }
+    // Official json.dumps(ensure_ascii=False) separators and string escaping.
+    private fun jsonText(value:Any?):String=ToolJson.encode(value,spaced=true)
 }

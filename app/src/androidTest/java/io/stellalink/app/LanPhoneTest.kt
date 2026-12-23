@@ -1,6 +1,7 @@
 package io.stellalink.app
 
 import android.app.Application
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
@@ -46,6 +47,12 @@ class LanPhoneTest {
         }
     }
     private fun host(tls:Boolean=true,deep:Boolean=false,filename:String=small,body:(Studio,Client)->Unit) {
+        // Instrumentation restarts its target process. The disposable fixture
+        // must regain foreground before loading, otherwise some phone vendors
+        // freeze the no-Activity process before the LAN foreground service starts.
+        if(app.packageName.endsWith(".tooltest") && InstrumentationRegistry.getArguments().getString("tool_fixture")=="yes")
+            runner.runOnMainSync { app.startActivity(Intent(app,MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)) }
         Log.i("StellaLinkTest","API setup begin deep=$deep file=$filename")
         val file=Library(app).models().firstOrNull{if(deep) it.deep else it.file==filename} ?: isolatedFixture(deep,filename)
         assumeTrue("Import required GGUF",file!=null)
@@ -61,6 +68,11 @@ class LanPhoneTest {
             waitFor { !studio.state.value.busy }
             assertTrue(studio.state.value.notice,studio.state.value.loaded==file)
             Log.i("StellaLinkTest","API model loaded")
+            if(filename==qwen4) {
+                val backend=studio.state.value.backend
+                assertTrue("Qwen4 must use the self-developed C++ route: $backend",backend.startsWith("Stella Qwen4 CPU / ") && backend.contains("native HC+QSA+PLE"))
+                Log.i("StellaLinkTest","Qwen4 native route verified: $backend")
+            }
             val history=studio.state.value.history
             val chat=studio.state.value.chat
             val port=Random.nextInt(22000,49000)
@@ -446,6 +458,43 @@ class LanPhoneTest {
     @Test fun complexAgentStreaming()=host {_,c->agentCycle(c,true,"required",complex=true)}
     @Test fun qwen4AgentNonStreaming()=host(filename=qwen4) {_,c->agentCycle(c,false,"required")}
     @Test fun qwen4AgentStreaming()=host(filename=qwen4) {_,c->agentCycle(c,true,"required")}
+    @Test fun qwen4CancelResetAndRotate()=host(filename=qwen4) {studio,c->
+        // Disconnect during prefill, then prove the next independent request has
+        // no stale recurrent/KV/PLE state. Never alter the user's formal package.
+        val large=c.chat("This is an irrelevant note. ".repeat(160)+
+            "\nCount from one to one hundred.",true).put("max_tokens",256).toString()
+        c.begin(large).use {socket->
+            assertTrue(socket.getInputStream().bufferedReader().readLine().contains("200 OK"))
+            waitFor{studio.state.value.stage==Stage.LAN}
+            c.request(429,c.chat("Reply exactly OK.").toString())
+            c.request(200)
+        }
+        waitFor(15000){!studio.state.value.busy}
+        assertEquals(0,studio.lan.state.value.completed)
+        val fresh=JSONObject(c.request(200,c.chat("Reply exactly OK.").put("max_tokens",16).toString()))
+            .getJSONArray("choices").getJSONObject(0)
+        assertEquals("stop",fresh.getString("finish_reason"))
+        assertEquals("OK",fresh.getJSONObject("message").getString("content").trim().trimEnd('.','!'))
+        assertEquals(1,studio.lan.state.value.completed)
+        val oldFingerprint=studio.lan.state.value.fingerprint
+        studio.stopLan()
+        waitFor{!studio.lan.state.value.enabled}
+        runner.runOnMainSync{studio.startLan(c.endpoint.port,true)}
+        waitFor{!studio.lan.state.value.starting}
+        assertTrue(studio.lan.state.value.error,studio.lan.state.value.running)
+        val next=Client(studio)
+        assertNotEquals(c.token,next.token)
+        assertNotEquals(oldFingerprint,studio.lan.state.value.fingerprint)
+        next.request(401,key=c.token)
+        next.request(200)
+        next.begin(large).use {
+            waitFor{studio.state.value.stage==Stage.LAN}
+            studio.stopLan()
+            waitFor(15000){!studio.state.value.busy}
+        }
+        assertFalse(studio.lan.state.value.enabled)
+        Log.i("StellaLinkTest","Qwen4 disconnect cancel, fresh state, key rotation and stop cancel PASS")
+    }
     @Test fun deepSeekAgentNonStreaming()=host(deep=true) {_,c->agentCycle(c,false,"required")}
     @Test fun deepSeekAgentStreaming()=host(deep=true) {_,c->agentCycle(c,true,"required")}
 
