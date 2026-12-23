@@ -15,8 +15,8 @@ and format reference, not a production dependency.
 - Reuses existing Math/Pool/NEON/DotProd/I8MM, ExpertCache, sampling and cancellation.
 - Native byte-rank tokenizer plus official Unicode pre-segmentation and control
   token boundaries. See [tokenizer tests](qwen4-tokenizer.md).
-- **CPU and RAM KV only.** GPU, vision/audio, disk-backed QSA/KV and MTP speculative
-  decoding are not implemented. MTP-only files are not complete models.
+- **CPU only, with RAM or RAM + storage KV/QSA.** GPU, vision/audio and MTP
+  speculative decoding are not implemented. MTP-only files are not complete models.
 - Every request clears recurrent, PLE and QSA history and recomputes the supplied
   messages. No unsafe prefix rewind or recurrent snapshots.
 - PLE is accessed in the original read-only mapping, not expanded into a resident
@@ -118,6 +118,107 @@ peak RSS 2,293,500 KiB (2.19 GiB). Android thermal status remained 0 at sampled
 checks. This single diagnostic includes trace output and is not a benchmark
 comparison with other engines or a guarantee of sustained phone performance.
 
+## Native hybrid storage
+
+The memory + storage path uses the same native `KvStore`, not an external
+inference engine or a file-shaped placeholder. Full-attention FP16 K/V and the
+already-FP16-rounded QSA pooled keys are stored in one anonymous private file.
+The GDN matrices, PLE histories, incomplete-pool accumulation and small working
+buffers stay in RAM. Moving a pool key from FP32 containing an exact half value
+to its half representation introduces no new numerical quantization.
+
+Indexes are read in at most 256-pool tiles. Selected KV rows are sorted and
+coalesced into contiguous reads; I/O checks cancellation at each 1 MiB boundary.
+RAM uses direct views for contiguous selections. Buffers have pre-reserved
+upper bounds and are reused. In storage mode, within a single layer/batch only,
+a selection that preserves all previous rows and appends the current token
+reuses the bounded FP16 tile. Any changed top-k/pool membership rereads the
+selection. This is not an all-context RAM cache and is invalidated at every
+layer/batch boundary. Storage is sparse and grows with written rows;
+a logical file end near the configured capacity does not mean all its holes
+consume disk blocks.
+
+The 25-field Qwen4 inspection result appends KV bytes/token, index bytes/full
+pool, uniform pool size and bounded workspace bytes. Conservative native/Kotlin
+admission is the same:
+
+```text
+store = kv_bytes_per_token * context
+      + index_bytes_per_pool * floor(context / pool_size)
+dynamic_RAM = 32 * context + 8 * floor(context / pool_size)
+base = shared + fixed_state + 8 * largest_expert + 384 MiB
+     + workspace + dynamic_RAM + (RAM_mode ? store : 0)
+```
+
+Explicit RAM and storage modes never silently change into each other. AUTO
+selects RAM when its full admission budget fits, otherwise eligible storage;
+fixed GDN/PLE state, bounded I/O tiles and generation metadata remain in RAM.
+The selected execution mode is exposed by the native backend string.
+
+The expert cache is added separately. Dynamic RAM includes context-scaled prefix,
+input/latency-vector capacity and QSA selection metadata. Storage capacity is
+checked with overflow-safe arithmetic, capped at 4 TiB and requires 512 MiB free
+space beyond that capacity. Only empty, unlinked, same-owner, read/write regular
+file descriptors are accepted. Model files and named files are rejected before
+any write. This is an admission estimate, not a bound on the OS page cache or
+unrelated application UI allocations.
+
+Cancellation and failed inference discard the partially written state instead
+of resuming it. Reset truncates file size/allocated blocks to zero; closing the
+session releases its owned duplicate descriptor. Read/write failures become
+normal errors, not SIGBUS from a writable mapping. Runtime state is not designed
+for persistence after process exit.
+
+Device storage tests: **10/10** groups passed, covering RAM/disk bit equality,
+actual allocated blocks, repeated reset, range/overflow/descriptor ownership,
+truncated reads, cancellation between I/O tiles, bounded EFBIG fault injection
+and duplicate-FD lifetime. No test fills the device to simulate ENOSPC.
+Tiny independent-NumPy comparison passes **133/133** tensors, **19/19** greedy
+and **5/5** chunk/reset invariants in both modes; all **1917** native trace files
+are byte-identical between RAM and storage, including the bounded batch-tile
+optimization. The actual-model long-run comparison below uses the same fixed
+token IDs and chunking, rather than comparing different generated histories.
+
+### Actual-model hybrid results
+
+The same **2053 fixed input tokens** (2048 prefill + five more) were evaluated
+in RAM, initial storage, and bounded-tile storage modes. All **140 trace files**
+(16,023,204 bytes per run), including QSA selected rows/scores, layer outputs
+and full vocabulary logits, are byte-identical across the three runs. Prefill
+chooses token 279; the continuation chooses token 11. After cancellation, a fresh
+17-token request returns token 3793 (`OK`) with the same full logits as RAM.
+
+At 2053 tokens, storage reports **43,358,720 bytes written**, **43,544,576 bytes
+actually allocated** (85,048 filesystem blocks), within a logical 4096-token
+capacity of 86,507,520 bytes. Reset and cancellation both leave file length,
+allocated blocks and reported KV storage bytes at zero. A diagnostic `fsync`
+and `/proc` write counters independently verified nonempty file I/O; production
+does not force an `fsync` after every generation step.
+
+The bounded-tile change reduces measured KV/index reads from **43,191,715,072**
+to **2,790,497,536 bytes** (93.54% fewer), and read calls from 61,995 to 4,257.
+These are cache-layer counters, not total model-file reads.
+
+| Single diagnostic run | 2048-token prefill | Peak process RSS |
+| --- | ---: | ---: |
+| RAM | 215.641 s | 2,294,296 KiB |
+| Initial storage | 280.841 s | 2,283,860 KiB |
+| Bounded-tile storage | 275.969 s | 2,293,072 KiB |
+
+This is a correctness/I/O comparison, **not a repeatable performance benchmark**.
+Storage remains slower in this sample and the RSS reduction is negligible at
+this short history. Model mappings, allocator state and reclaimable filesystem
+page cache dominate; storage mode is not a promise to reduce total system memory
+or improve token speed. No peak-memory claim is extrapolated to longer inputs.
+
+An additional independent **131072-context capacity** smoke test loads the same
+model and evaluates only 17 tokens, returning `OK`. Logical capacity is
+2,768,240,640 bytes, with 573,440 bytes actually allocated. This checks large
+sparse offsets and a short real write/read, **not a 131072-token prompt or its
+speed/quality**. It does not change the user's formal app settings. Probe-owned
+phone executables, traces, synthetic weights and token fixtures were removed
+after evidence collection; the original downloaded GGUF was retained unchanged.
+
 ## Developer reproduction
 
 Build with `STELLA_PHONE_TOOLS=ON` and the existing Android NDK. These executables
@@ -126,14 +227,17 @@ are developer-only; generated weights, oracle libraries and traces do not ship.
 ```text
 python tools/qwen4_tiny_oracle.py generate <fixture-dir>
 stella-q4-layout-tests
+stella-q4-storage-tests
 stella-q4-kernels <actual-model.gguf>
 stella-q4-native <tiny-qwen4.gguf> @<tokens.txt> <trace-dir>
 python tools/qwen4_tiny_oracle.py compare <fixture-dir> <trace-dir>
 ```
 
 `stella-q4-native` accepts a read-only real model and fixed token IDs as well.
-The optional final `reference` argument chooses the existing FP32 activation
-matrix path. Trace generation always executes the same native graph.
+The optional `reference` flag chooses the existing FP32 activation matrix path;
+`disk` creates an anonymous scratch file and reports real I/O and allocated
+blocks. `context=N` and `cache=N` change only the independent probe. Trace
+generation always executes the same native graph.
 
 LAN JSON/SSE tool round trips, client disconnect/cancellation, credential
 rotation and old-model regressions are recorded separately in [phone tests](phone.md)
@@ -141,7 +245,7 @@ and [LAN protocol](lan.md). Publishing remains gated on those integration checks
 
 ## Release dependency verification (0.7.1)
 
-The release was rebuilt offline with `:app:clean :app:assembleRelease :app:lintRelease`
+The earlier RAM-only release candidate was rebuilt offline with `:app:clean :app:assembleRelease :app:lintRelease`
 after removing the separate reference-runtime checkout. Native link auditing checked
 all 22 project source objects and LLD trace/map/archive extraction records, not only
 APK filenames. The only static archives were Android NDK libc++, libc++abi,
@@ -149,9 +253,11 @@ libunwind and compiler builtins; no external inference runtime or git submodule
 was linked. An independently relinked audit library was byte-identical to the
 actual unstripped release library. The APK's stripped library matched the Gradle
 output, and the other native library was AndroidX `graphics-path:1.0.1` for UI.
-This does not mean zero third-party code: the existing MIT quantization tables,
+The hybrid candidate must repeat the clean-build/dependency audit before
+publishing. This does not mean zero third-party code: the existing MIT quantization tables,
 Android platform and UI dependencies remain acknowledged in NOTICE.
 
-The actual phone API route was asserted as `Stella Qwen4 CPU / CPU · DotProd /
-native HC+QSA+PLE (no MTP)`, obtained from the C++ session through JNI.
+The actual phone API route was asserted to use the `Stella Qwen4 CPU` prefix
+and `native HC+QSA+PLE (no MTP)` graph, obtained from the C++ session through
+JNI. Hybrid sessions additionally report `KV storage + QSA pools`.
 Reference-engine first-token timings are not reported as StellaLink performance.

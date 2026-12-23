@@ -44,7 +44,7 @@
 | --- | --- |
 | Qwen | Qwen2 / 2.5、Qwen2 MoE、Qwen3、Qwen3 MoE、混合注意力 Qwen3.5 和 Qwen3.5 MoE 文本布局。部分 MoE 变体只核对过远端索引 |
 | Llama、Gemma、Phi | Llama 架构含 TinyLlama、SmolLM2、Llama 3，Gemma 1 / 2 / 3、Phi 3 的适配变体 |
-| Qwen4 | `qwen4exp` 自研 CPU 纯文本实验路径，已测 Qwen4-35B-A3B UD-IQ1_M 合并 GGUF；HC / GDN / QSA / PLE 原生执行。仅内存 KV，暂不支持 GPU、视觉或 MTP 推测解码；[范围与数值验证](docs/qwen4-native.md) |
+| Qwen4 | `qwen4exp` 自研 CPU 纯文本实验路径，已测 Qwen4-35B-A3B UD-IQ1_M 合并 GGUF；HC / GDN / QSA / PLE 原生执行。支持内存或内存 + 存储 KV/QSA 缓存，暂不支持 GPU、视觉或 MTP 推测解码；[范围与数值验证](docs/qwen4-native.md) |
 | DeepSeek | R1 Distill 的适配 Qwen / Llama 布局。V4.1 Flash 1214 为实验性纯文本，限定 [Unsloth UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_S) 的合并单文件布局 |
 | 其他公开仓库 | 可以搜索、检查和下载。未通过检查的完整文件保留在下载目录中 |
 
