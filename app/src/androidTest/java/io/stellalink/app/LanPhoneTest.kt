@@ -3,6 +3,8 @@ package io.stellalink.app
 import android.app.Application
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.ParcelFileDescriptor
+import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.lifecycle.Lifecycle
@@ -21,6 +23,7 @@ import org.junit.runner.RunWith
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.io.File
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import javax.net.ssl.SSLContext
@@ -42,7 +45,8 @@ class LanPhoneTest {
         }
     }
     private fun host(tls:Boolean=true,deep:Boolean=false,filename:String=small,body:(Studio,Client)->Unit) {
-        val file=Library(app).models().firstOrNull{if(deep) it.deep else it.file==filename}
+        Log.i("StellaLinkTest","API setup begin deep=$deep file=$filename")
+        val file=Library(app).models().firstOrNull{if(deep) it.deep else it.file==filename} ?: isolatedFixture(deep,filename)
         assumeTrue("Import required GGUF",file!=null)
         val owner=object:ViewModelStoreOwner {override val viewModelStore=ViewModelStore()}
         lateinit var studio:Studio
@@ -51,9 +55,11 @@ class LanPhoneTest {
             studio.draft("private handset draft")
             studio.load(requireNotNull(file))
         }
+        Log.i("StellaLinkTest","API model load queued")
         try {
             waitFor { !studio.state.value.busy }
             assertTrue(studio.state.value.notice,studio.state.value.loaded==file)
+            Log.i("StellaLinkTest","API model loaded")
             val history=studio.state.value.history
             val chat=studio.state.value.chat
             val port=Random.nextInt(22000,49000)
@@ -62,6 +68,7 @@ class LanPhoneTest {
             val status=studio.lan.state.value
             assertTrue(status.error ?: "Listener did not start",status.running)
             val client=Client(studio)
+            Log.i("StellaLinkTest","API listener ready")
             body(studio,client)
             waitFor{!studio.state.value.busy}
             assertEquals("private handset draft",studio.state.value.draft)
@@ -78,6 +85,22 @@ class LanPhoneTest {
             assertFalse("Listener remained open after stop",reachable)
         } finally {
             runner.runOnMainSync {studio.stopLan();owner.viewModelStore.clear()}
+        }
+    }
+
+    // Explicit opt-in for a separate, disposable test package. Never register or alter
+    // the handset user's model catalog, grants, preferences or GGUF files.
+    private fun isolatedFixture(deep:Boolean,filename:String):Model? {
+        if(!app.packageName.endsWith(".tooltest") || InstrumentationRegistry.getArguments().getString("tool_fixture")!="yes") return null
+        val name=if(deep) "DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf" else filename
+        require(name in listOf(small,"Qwen3-4B-Q4_K_M.gguf","Qwen3-30B-A3B-Q4_K_M.gguf",
+            "Qwen3.5-0.8B-BF16.gguf","DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf"))
+        val source=File("/sdcard/Download/StellaLink",name)
+        if(!source.isFile) return null
+        return ParcelFileDescriptor.open(source,ParcelFileDescriptor.MODE_READ_ONLY).use {
+            Log.i("StellaLinkTest","API fixture inspect $name")
+            Model.inspected(Uri.fromFile(source).toString(),name,Native.inspect(it.fd)).copy(
+                custom=Config(context=4096,limit=512,threads=4,temperature=0f,gpu=0,cacheMiB=256))
         }
     }
 
@@ -340,6 +363,82 @@ class LanPhoneTest {
         verifyStream(c,c.chat(question,true))
     }
 
+    private fun agentCycle(c:Client,stream:Boolean,choice:Any) {
+        val schema=JSONObject("""{"type":"object","properties":{"city":{"type":"string","description":"City name in English"}},"required":["city"]}""")
+        val tools=JSONArray().put(JSONObject().put("type","function").put("function",JSONObject()
+            .put("name","lookup_weather").put("description","Read the current measured weather and observation code for a city.")
+            .put("parameters",schema)))
+        val body=c.chat("Call lookup_weather for Paris. Then report its temperature and observation code. Do not guess the current weather.",stream)
+            .put("max_tokens",256).put("tools",tools).put("tool_choice",choice)
+        fun read(body:JSONObject):Pair<JSONObject,String> {
+            Log.i("StellaLinkTest","Tool request stream=$stream messages="+body.getJSONArray("messages").length())
+            val raw=c.request(200,body.toString())
+            Log.i("StellaLinkTest","Tool response received stream=$stream chars="+raw.length)
+            if(!stream) {
+                val item=JSONObject(raw).getJSONArray("choices").getJSONObject(0)
+                return item.getJSONObject("message") to item.getString("finish_reason")
+            }
+            val content=StringBuilder()
+            val calls=sortedMapOf<Int,JSONObject>()
+            var reason=""
+            val events=raw.lineSequence().filter{it.startsWith("data: ")}.map{it.substring(6)}.toList()
+            assertEquals("[DONE]",events.last())
+            for(event in events.dropLast(1)) {
+                val value=JSONObject(event)
+                assertFalse(value.toString(),value.has("error"))
+                val item=value.getJSONArray("choices").optJSONObject(0) ?: continue
+                if(!item.isNull("finish_reason")) reason=item.getString("finish_reason")
+                val delta=item.getJSONObject("delta")
+                content.append(delta.optString("content",""))
+                val chunks=delta.optJSONArray("tool_calls") ?: continue
+                for(i in 0 until chunks.length()) {
+                    val chunk=chunks.getJSONObject(i)
+                    val index=chunk.getInt("index")
+                    val target=calls.getOrPut(index) {JSONObject().put("id","").put("type","function")
+                        .put("function",JSONObject().put("name","").put("arguments",""))}
+                    if(chunk.has("id")) target.put("id",target.getString("id")+chunk.getString("id"))
+                    chunk.optJSONObject("function")?.let {f->
+                        val to=target.getJSONObject("function")
+                        for(key in listOf("name","arguments")) if(f.has(key)) to.put(key,to.getString(key)+f.getString(key))
+                    }
+                }
+            }
+            assertFalse(content.toString(),content.contains("<tool_call") || content.contains("<function=") || content.contains("｜DSML｜"))
+            val message=JSONObject().put("role","assistant").put("content",content.toString())
+            if(calls.isNotEmpty()) message.put("tool_calls",JSONArray(calls.values.toList()))
+            return message to reason
+        }
+        val (assistant,reason)=read(body)
+        assertEquals(assistant.toString(),"tool_calls",reason)
+        val calls=assistant.getJSONArray("tool_calls")
+        assertEquals(1,calls.length())
+        val call=calls.getJSONObject(0)
+        assertTrue(call.getString("id").startsWith("call_"))
+        assertEquals("function",call.getString("type"))
+        val function=call.getJSONObject("function")
+        assertEquals("lookup_weather",function.getString("name"))
+        assertEquals("paris",JSONObject(function.getString("arguments")).getString("city").lowercase())
+        body.getJSONArray("messages").put(assistant).put(JSONObject().put("role","tool")
+            .put("tool_call_id",call.getString("id"))
+            .put("content","""{"city":"Paris","temperature_c":29,"observation_code":"ZX-731"}"""))
+        body.put("tool_choice","none").put("max_tokens",160)
+        val (final,finished)=read(body)
+        assertEquals("stop",finished)
+        assertFalse(final.has("tool_calls"))
+        val text=final.getString("content")
+        assertTrue(text,text.contains("29") && text.contains("731"))
+        Log.i("StellaLinkTest","Tool cycle model="+c.model+" stream="+stream+" choice="+choice+
+            " first=tool_calls final="+finished+" answer="+text.take(180))
+    }
+    @Test fun qwenAgentNonStreaming()=host {_,c->agentCycle(c,false,"auto")}
+    @Test fun qwenAgentStreaming()=host {_,c->
+        agentCycle(c,true,JSONObject("""{"type":"function","function":{"name":"lookup_weather"}}"""))
+    }
+    @Test fun qwen35AgentNonStreaming()=host(filename="Qwen3.5-0.8B-BF16.gguf") {_,c->agentCycle(c,false,"required")}
+    @Test fun qwen35AgentStreaming()=host(filename="Qwen3.5-0.8B-BF16.gguf") {_,c->agentCycle(c,true,"required")}
+    @Test fun deepSeekAgentNonStreaming()=host(deep=true) {_,c->agentCycle(c,false,"required")}
+    @Test fun deepSeekAgentStreaming()=host(deep=true) {_,c->agentCycle(c,true,"required")}
+
     /** Explicit USB-paired integration test only. The ephemeral HTTPS session is
      * delivered to the authorized ADB client in memory. Never print that status.
      * The chat itself must come from another device, on the LAN address. */
@@ -353,6 +452,20 @@ class LanPhoneTest {
                 putString("ephemeral",Base64.encodeToString(ticket.toString().toByteArray(),Base64.NO_WRAP))
             })
             waitFor(65000){studio.lan.state.value.external && studio.lan.state.value.completed==1}
+        }
+    }
+
+    /** Four Chat Completions requests from a real OpenAI SDK client: two full cycles. */
+    @Test fun pairedAgentClient() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("paired_agent")=="yes")
+        host {studio,client->
+            val ticket=JSONObject().put("url",client.endpoint.toString()).put("key",client.token)
+                .put("model",client.model).put("sha256",studio.lan.state.value.fingerprint)
+                .put("certificate",requireNotNull(studio.lan.pem()))
+            runner.sendStatus(81,Bundle().apply {
+                putString("ephemeral",Base64.encodeToString(ticket.toString().toByteArray(),Base64.NO_WRAP))
+            })
+            waitFor(120000){studio.lan.state.value.external && studio.lan.state.value.completed==4}
         }
     }
 }

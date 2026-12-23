@@ -1,0 +1,133 @@
+"""Real OpenAI Python SDK non-streaming and SSE tool cycles over verified phone HTTPS.
+
+Requires openai + httpx and a USB-authorized phone with the matching test package.
+No inference, model copy, arbitrary tool execution or persistent credentials on this computer.
+The test-only pairing data is kept in memory and never printed or saved.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.client
+import ipaddress
+import json
+import ssl
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+
+def agent(ticket: dict) -> None:
+    import httpx
+    from openai import OpenAI
+
+    url = urlsplit(ticket["url"])
+    ip = ipaddress.IPv4Address(url.hostname)
+    if (url.scheme != "https" or url.path != "/v1" or url.username or not url.port
+            or not any(ip in ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+        raise ValueError("Expected phone LAN HTTPS endpoint")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_verify_locations(cadata=ticket["certificate"])
+    probe = http.client.HTTPSConnection(str(ip), url.port, context=ctx, timeout=10)
+    try:
+        probe.connect()
+        if hashlib.sha256(probe.sock.getpeercert(binary_form=True)).hexdigest().upper() != ticket["sha256"]:
+            raise ValueError("Certificate fingerprint mismatch")
+        if probe.sock.getsockname()[0] == str(ip):
+            raise ValueError("Expected a different client IP")
+    finally:
+        probe.close()
+    tools = [{"type": "function", "function": {
+        "name": "lookup_weather", "description": "Read current weather and observation code for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    }}]
+    with OpenAI(base_url=ticket["url"], api_key=ticket["key"], max_retries=0,
+                http_client=httpx.Client(verify=ctx, trust_env=False, timeout=90)) as client:
+        assert client.models.list().data[0].id == ticket["model"]
+        ids = set()
+        for streaming in (False, True):
+            messages = [{"role": "user", "content":
+                         "Call lookup_weather for Paris. Then report its temperature and observation code. Do not guess."}]
+
+            def request(choice):
+                kwargs = dict(model=ticket["model"], messages=messages, tools=tools, tool_choice=choice,
+                              temperature=0, max_tokens=256, stream=streaming)
+                if not streaming:
+                    result = client.chat.completions.create(**kwargs).choices[0]
+                    return result.message.model_dump(exclude_none=True), result.finish_reason
+                kwargs["stream_options"] = {"include_usage": True}
+                content, calls, reason, usage = [], {}, None, None
+                with client.chat.completions.create(**kwargs) as events:
+                    for event in events:
+                        if event.usage:
+                            usage = event.usage
+                        for item in event.choices:
+                            reason = item.finish_reason or reason
+                            content.append(item.delta.content or "")
+                            for part in item.delta.tool_calls or []:
+                                call = calls.setdefault(part.index, {"id": "", "type": "function",
+                                                                      "function": {"name": "", "arguments": ""}})
+                                call["id"] += part.id or ""
+                                if part.function:
+                                    call["function"]["name"] += part.function.name or ""
+                                    call["function"]["arguments"] += part.function.arguments or ""
+                assert usage and usage.completion_tokens > 0
+                message = {"role": "assistant", "content": "".join(content)}
+                assert "<tool_call" not in message["content"]
+                if calls:
+                    message["tool_calls"] = [calls[i] for i in sorted(calls)]
+                return message, reason
+
+            message, reason = request("required")
+            assert reason == "tool_calls", reason
+            assert len(message["tool_calls"]) == 1
+            call = message["tool_calls"][0]
+            assert call["id"].startswith("call_") and call["id"] not in ids
+            ids.add(call["id"])
+            assert call["function"]["name"] == "lookup_weather"
+            assert json.loads(call["function"]["arguments"])["city"].lower() == "paris"
+            messages.append(message)
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({
+                "city": "Paris", "temperature_c": 29, "observation_code": "ZX-731"})})
+            final, reason = request("none")
+            assert reason == "stop" and not final.get("tool_calls")
+            assert "29" in final["content"] and "731" in final["content"]
+            print("SDK Agent PASS", "SSE" if streaming else "JSON", "tool_calls -> tool -> stop", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adb", default="adb")
+    parser.add_argument("--isolated", action="store_true", help="Use the disposable .tooltest fixture package")
+    args = parser.parse_args()
+    package = "io.stellalink.app" + (".tooltest" if args.isolated else "")
+    cmd = [args.adb, "-d", "shell", "am", "instrument", "-w", "-r", "-e", "class",
+           "io.stellalink.app.LanPhoneTest#pairedAgentClient", "-e", "paired_agent", "yes"]
+    if args.isolated:
+        cmd += ["-e", "tool_fixture", "yes"]
+    cmd += [package + ".test/androidx.test.runner.AndroidJUnitRunner"]
+    connected = verified = False
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        for line in proc.stdout:
+            prefix = b"INSTRUMENTATION_STATUS: ephemeral="
+            if line.startswith(prefix) and not connected:
+                try:
+                    agent(json.loads(base64.b64decode(line[len(prefix):].strip(), validate=True)))
+                    connected = True
+                except Exception as error:
+                    # Never echo API errors/request objects that may carry pairing material.
+                    print("Client error:", type(error).__name__, flush=True)
+            if line.strip() == b"INSTRUMENTATION_STATUS_CODE: 0":
+                verified = True
+        code = proc.wait()
+    if code or not (verified and connected):
+        print("FAIL: check LAN reachability, test packages and the imported Qwen3 fixture.")
+        return 1
+    print("PASS: phone confirmed four requests from a different LAN IP and closed the listener.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

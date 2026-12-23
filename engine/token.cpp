@@ -13,7 +13,7 @@ std::string utf8(int cp) {
     return {char(192|(cp>>6)),char(128|(cp&63))};
 }
 }
-Tokenizer::Tokenizer(VocabData data):controls(6,-1),eos(data.eos) {
+Tokenizer::Tokenizer(VocabData data):controls(7,-1),eos(data.eos) {
     auto &t=data.tokens;
     std::unordered_map<std::string_view,int> ids;
     ids.reserve(t.size());
@@ -42,6 +42,7 @@ Tokenizer::Tokenizer(VocabData data):controls(6,-1),eos(data.eos) {
                 set(4,"<｜begin▁of▁sentence｜>",true);set(5,"<｜end▁of▁sentence｜>",true);
                 check(controls[4]==0 && controls[5]==eos,"DeepSeek 起止标记无效");
                 stops.push_back(2);
+                controls[6]=optional("<｜System｜>");
             }
             break;
         case Chat::Qwen:
@@ -59,6 +60,10 @@ Tokenizer::Tokenizer(VocabData data):controls(6,-1),eos(data.eos) {
     }
     for(auto token:{"<|endoftext|>","<|end_of_text|>","<|eom_id|>","</s>","<eos>","<｜end▁of▁sentence｜>"})
         if(int id=optional(token);id>=0) stops.push_back(id);
+    // Non-role added tokens used by the official tool templates. The Kotlin
+    // splitter isolates these exact spans; a literal role marker is still ordinary text.
+    for(auto token:{"<tool_call>","</tool_call>","<tool_response>","</tool_response>","｜DSML｜"})
+        if(int id=optional(token);id>=0) toolText.emplace(token,id);
     if(data.split==Split::Spm) {
         prepareSpm(std::move(data));
         return;
@@ -264,7 +269,10 @@ std::vector<int> Tokenizer::encode(Bytes text,std::span<const int> ends) const {
             if(!spmScores.empty()) spmPiece(text.subspan(off,cut-off),off==0,ids);
             else {
                 check(cut-off<=(2u<<20),"单个分词段过长，请分段发送");
-                piece(text.subspan(off,cut-off),ids);
+                auto raw=text.subspan(off,cut-off);
+                auto tool=toolText.find(std::string(reinterpret_cast<const char *>(raw.data()),raw.size()));
+                if(tool!=toolText.end()) ids.push_back(tool->second);
+                else piece(raw,ids);
             }
             off=cut;
         }

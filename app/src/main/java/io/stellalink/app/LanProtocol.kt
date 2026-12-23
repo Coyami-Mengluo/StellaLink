@@ -29,7 +29,8 @@ internal fun occupied():Nothing=throw ApiFault(429,"engine_busy","手机正在�
 internal fun unavailable():Nothing=throw ApiFault(503,"unavailable","局域网服务或当前模型不可用。")
 
 // Read only JSON, reject duplicate keys, avoid recursively parsing arbitrary input depth.
-private fun parseBody(data:ByteArray):JSONObject {
+internal fun parseBody(data:ByteArray):JSONObject {
+    if(data.size>8*1024*1024) throw ApiFault(413,"request_too_large","请求体超过 8 MiB。")
     var nodes=0
     fun read(r:JsonReader,depth:Int):Any {
         if(depth>12 || ++nodes>32768) invalid("JSON 嵌套或字段过多。")
@@ -50,7 +51,12 @@ private fun parseBody(data:ByteArray):JSONObject {
             }
             JsonToken.STRING -> r.nextString()
             JsonToken.BOOLEAN -> r.nextBoolean()
-            JsonToken.NUMBER -> r.nextDouble().also {if(!it.isFinite()) invalid("数字超出范围。")}
+            JsonToken.NUMBER -> r.nextString().let {
+                if(it.length>128) invalid("数字超出范围。")
+                val value=it.toBigDecimal()
+                if(!value.toDouble().isFinite()) invalid("数字超出范围。")
+                value
+            }
             JsonToken.NULL -> {r.nextNull();JSONObject.NULL}
             else -> invalid("需要 JSON 对象。")
         }
@@ -75,7 +81,7 @@ internal fun modelList(model:String,created:Long):JSONObject {
 internal class ApiChat private constructor(
     val turns:List<Turn>,val system:String,val streaming:Boolean,val usage:Boolean,
     val requestedLimit:Int?,val temperature:Float?,val topP:Float,val seed:Int,
-    val stop:List<String>
+    val stop:List<String>,val messages:List<ApiMessage>,val tools:ToolPolicy
 ) {
     companion object {
         fun parse(bytes:ByteArray,model:String):ApiChat {
@@ -108,32 +114,56 @@ internal class ApiChat private constructor(
             if(data.opt("model") !is String) invalid("需要 model，请先读取 /v1/models。")
             if(data.opt("model")!=model) throw ApiFault(404,"model_not_found","请使用手机当前加载的模型 ID。")
             if((integer("n",1) ?: 1)!=1) invalid("每次只能生成一个回答。")
-            if(listOf("tools","functions","function_call","tool_choice","logit_bias","audio","prediction")
+            if(listOf("functions","function_call","logit_bias","audio","prediction")
                     .any{!data.isNull(it)} || data.flag("logprobs") || data.flag("store") ||
                 (number("frequency_penalty") ?: 0.0)!=0.0 || (number("presence_penalty") ?: 0.0)!=0.0 ||
                 (!data.isNull("response_format") && data.optJSONObject("response_format")?.opt("type")!="text"))
-                invalid("当前仅支持单个文本回答，不支持工具、记录、惩罚或结构化输出。")
+                invalid("不支持旧版 functions/function_call、记录、惩罚或结构化输出。")
+            val tools=ToolPolicy.parse(data)
             val messages=data.optJSONArray("messages") ?: invalid("messages 应为数组。")
             if(messages.length() !in 1..4096) invalid("需要 1 到 4096 条消息。")
             val roles=ArrayList<Turn>()
+            val history=ArrayList<ApiMessage>()
             val system=ArrayList<String>()
+            val ids=HashSet<String>()
+            val pending=linkedMapOf<String,ApiToolCall>()
+            val replies=HashMap<String,ApiMessage>()
             for(i in 0 until messages.length()) {
                 val m=messages.optJSONObject(i) ?: invalid("消息格式不正确。")
-                if(!m.isNull("tool_calls") || !m.isNull("function_call")) invalid("不支持工具结果。")
-                val content=text(m)
+                val role=m.opt("role") as? String ?: invalid("需要消息角色。")
+                if(!m.isNull("function_call")) invalid("请使用 tool_calls，不支持旧版 function_call。")
+                if(role!="assistant" && !m.isNull("tool_calls")) invalid("只有 assistant 可包含 tool_calls。")
+                if(role!="tool" && !m.isNull("tool_call_id")) invalid("只有 tool 消息可包含 tool_call_id。")
+                if(pending.isNotEmpty() && role!="tool") invalid("必须先提供所有 tool_calls 的工具结果。")
+                val calls=if(role=="assistant") parseHistoryCalls(m,ids) else emptyList()
+                val content=if(role=="assistant" && calls.isNotEmpty() && m.isNull("content")) "" else text(m)
                 when(m.opt("role")) {
                     "system","developer" -> {
                         if(roles.isNotEmpty()) invalid("系统指令须放在消息开头。")
                         if(content.isNotBlank()) system+=content
                     }
                     "user","assistant" -> {
-                        if(content.isBlank()) invalid("消息不能为空。")
+                        if(content.isBlank() && calls.isEmpty()) invalid("消息不能为空。")
                         roles+=Turn(m.opt("role")=="user",content)
+                        history+=ApiMessage(role,content,calls)
+                        calls.forEach{pending[it.id]=it}
+                    }
+                    "tool" -> {
+                        val id=m.opt("tool_call_id") as? String ?: invalid("tool 消息需要 tool_call_id。")
+                        if(id !in pending || replies.containsKey(id)) invalid("tool_call_id 未关联待处理调用或结果重复。")
+                        replies[id]=ApiMessage(role,content,toolCallId=id)
+                        if(replies.size==pending.size) {
+                            // Qwen templates associate responses by order, not by an ID in the prompt.
+                            pending.keys.forEach {history+=requireNotNull(replies[it])}
+                            pending.clear();replies.clear()
+                        }
                     }
                     else -> invalid("不支持该消息角色。")
                 }
             }
-            if(roles.lastOrNull()?.user!=true) invalid("最后一条必须为用户消息。")
+            if(pending.isNotEmpty()) invalid("缺少 tool_calls 的工具结果。")
+            if(history.lastOrNull()?.role !in listOf("user","tool")) invalid("最后一条必须为 user 或 tool 消息。")
+            if(history.none{it.role=="user"}) invalid("对话需要至少一条 user 消息。")
             val temp=number("temperature")
             val p=number("top_p") ?: 0.9
             if((temp!=null && temp !in 0.0..2.0) || p !in 0.0..1.0) invalid("temperature 应为 0 到 2，top_p 为 0 到 1。")
@@ -150,7 +180,7 @@ internal class ApiChat private constructor(
             }
             if(stop.size>4 || stop.any{it.length !in 1..256}) invalid("最多 4 个停止词，每个 1 至 256 个字符。")
             return ApiChat(roles,system.joinToString("\n\n"),stream,options?.flag("include_usage")==true,
-                a ?: b,temp?.toFloat(),p.toFloat(),integer("seed",Int.MIN_VALUE) ?: Random.nextInt(),stop)
+                a ?: b,temp?.toFloat(),p.toFloat(),integer("seed",Int.MIN_VALUE) ?: Random.nextInt(),stop,history,tools)
         }
     }
 }
@@ -209,7 +239,7 @@ internal class ApiAnswer(private val model:String) {
     private val id="chatcmpl-"+UUID.randomUUID().toString().replace("-","")
     private val created=System.currentTimeMillis()/1000
     fun message(text:String?=null,first:Boolean=false,finish:String?=null,stats:Metrics?=null,
-                stream:Boolean=true,report:Boolean=false):JSONObject {
+                stream:Boolean=true,report:Boolean=false,calls:List<ApiToolCall> = emptyList(),callIndex:Int=0):JSONObject {
         val response=JSONObject().put("id",id).put("object",if(stream) "chat.completion.chunk" else "chat.completion")
             .put("created",created).put("model",model)
         val choices=JSONArray()
@@ -217,6 +247,10 @@ internal class ApiAnswer(private val model:String) {
             val delta=JSONObject()
             if(first || !stream) delta.put("role","assistant")
             if(text!=null) delta.put("content",text)
+            else if(!stream) delta.put("content",JSONObject.NULL)
+            if(calls.isNotEmpty()) delta.put("tool_calls",JSONArray().apply {
+                calls.forEachIndexed {i,call->put(call.json().apply {if(stream) put("index",callIndex+i)})}
+            })
             choices.put(JSONObject().put("index",0).put(if(stream) "delta" else "message",delta)
                 .put("finish_reason",finish ?: JSONObject.NULL).put("logprobs",JSONObject.NULL))
         }

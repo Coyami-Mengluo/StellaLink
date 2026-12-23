@@ -19,6 +19,7 @@ adb -d shell am instrument -w -r -e class io.stellalink.app.PhoneTest,io.stellal
 | --- | --- |
 | PhoneTest | 权限、模板、GGUF 检查、模型加载、停止与复用、内存预算 |
 | LanPhoneTest | 真实局域网地址的 HTTPS 证书验证、鉴权、SSE、停止词、并发、断开、界面重建和各模型。跨设备方法需要明确启动 |
+| LanToolsTest | 工具参数校验、历史调用关联、家族模板、多调用、JSON/UTF-8 任意分块边界、错误文本回退及 OpenAI 响应结构 |
 | DensePhoneTest | 两个稠密模型的端到端 Vulkan、逐词元提交次数、思考流、前缀复用、中断、KV 扩容和迁移、CPU 选择器 |
 | StoreTest | 仓库链接、分片分组、序列化与路径检查 |
 | MergeLayoutPhoneTest | 仅含元数据的第一片、跨越 64 KiB 的索引、权重偏移、对齐填充、逐片摘要和异常输入 |
@@ -36,6 +37,35 @@ adb -d shell am instrument -w -r -e class io.stellalink.app.PhoneTest,io.stellal
 | CorpusPhoneTest | 用明确指定的临时样本检查真实文件、分词、重置、混合注意力状态和多条计算路径 |
 
 网络测试仅使用公开检索词及临时文件。运行前请确认网络、温度和可用空间。完整 DeepSeek 长输入可能持续很久。所有速度数字只对应记录的配置，不代表最大可达速度。
+
+## 0.7.0 Tool Calling 验证（2026-12-23）
+
+使用同一台 Android 17 / arm64 手机，在独立的 `io.stellalink.app.tooltest` 调试包中验证。原 `io.stellalink.app` 0.6.0 正式签名应用、其模型目录、会话和授权均未覆盖或清除。隔离测试通过显式 `tool_fixture=yes` 只读打开已有 GGUF；这不是正式应用申请所有文件访问权限。
+
+| 范围 | 实际结果 |
+| --- | --- |
+| Qwen3 0.6B Q8_0 | 非流式 auto 与流式指定函数均完成多轮闭环；回传 `29°C` / `ZX-731` 后正确自然语言回答，最终 stop，无工具标签泄漏 |
+| Qwen3.5 0.8B BF16 | 非流式与 SSE 的 required 闭环均通过；模型实际生成官方 XML 参数格式，服务端转换为 OpenAI JSON arguments |
+| 官方 OpenAI Python SDK | Windows 电脑通过手机局域网 HTTPS、不同源 IP 完成非流式和 SSE 两轮闭环，共 4 次聊天请求；`openai 3.76.1`、`httpx 0.29.0`，证书、IP 主机名及指纹验证开启，无 ADB 端口转发 |
+| 协议与回归 | LanToolsTest 9 项覆盖选择模式、非法输入、深度/大小/重复键、整数精度、历史关联、并行多调用、任意分块、异常回退及各家族模板；原有 HTTPS/HTTP、鉴权、SSE、停止/取消、界面重建、模型释放测试继续通过 |
+| DeepSeek V4.1 Flash 1214 UD-IQ1_S | DSML 模板及分块解析测试通过；232,979,609,344 字节完整模型可读取、加载和启动服务，但非流式闭环在首轮请求的 120 秒客户端等待上限超时，未取得完整调用。**不计为端到端通过**；本轮没有取得 DeepSeek SSE 闭环结果 |
+| Qwen2.5 / Llama 3 / 其他架构 | 模板和输出解析夹具覆盖；没有实际模型端到端结果，不代表所有微调版能可靠调用工具 |
+
+上述 Qwen 测试使用 CPU 4 线程、上下文 4096、温度 0。工具由客户端返回固定演示数据，没有执行模型生成的程序或请求真实天气。每轮核对请求前后的本机草稿、会话和历史不变，关闭服务后监听、密钥和证书均失效。DeepSeek 超时仅说明该配置下未完成本次验证，不能据此判定模板错误或保证更长等待会成功。
+
+最终合并验收为 17/17 通过（43.143 秒），另有官方 SDK 两轮跨设备闭环通过。可选 DeepSeek 1 项超时单独记录，不计入这 17 项成功数。arm64 release 构建及 lint 成功，lint 为 0 错误、8 项已有依赖版本 / target API / ChromeOS ABI 提示。
+
+在单独测试设备导入对应模型后，可点名运行：
+
+```powershell
+adb -d shell am instrument -w -r -e class 'io.stellalink.app.LanToolsTest,io.stellalink.app.LanPhoneTest#qwenAgentNonStreaming,io.stellalink.app.LanPhoneTest#qwenAgentStreaming,io.stellalink.app.LanPhoneTest#qwen35AgentNonStreaming,io.stellalink.app.LanPhoneTest#qwen35AgentStreaming' io.stellalink.app.test/androidx.test.runner.AndroidJUnitRunner
+python -m pip install openai httpx
+python tools/lan_agent_probe.py --adb adb
+```
+
+`lan_agent_probe.py` 启动显式配对测试，在内存中读取本次临时证书和密钥，验证两轮调用及不同客户端 IP 后自动关闭服务，不打印配对材料。它要求电脑和手机位于同一可互访局域网；不能把仅编译成功或跳过模型的测试当作真实模型通过。`--isolated` 仅用于自行构建的 `.tooltest` 独立包，源码默认构建仍使用正式包名，不要将不同签名的包覆盖安装到主力应用上。
+
+0.7.0 版本号为 7。本轮构建与验证不包含正式密钥签名、发布到 GitHub 或对用户正式应用的升级。
 
 ## 0.6.0 正式签名和应用更新
 

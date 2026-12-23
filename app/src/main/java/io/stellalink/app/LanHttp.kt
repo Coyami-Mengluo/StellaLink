@@ -20,6 +20,7 @@ internal class ApiCall(val host:LanHost,val request:ApiChat) {
     @Volatile var match=false
     @Volatile var result:Metrics?=null
     @Volatile var failure:ApiFault?=null
+    @Volatile var toolFormat=ToolFormat.QWEN
     fun offer(part:String) {
         if(cancelled || !chunks.offer(part)) {
             cancelled=true
@@ -111,7 +112,7 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             200->"OK";400->"Bad Request";401->"Unauthorized";403->"Forbidden";404->"Not Found"
             405->"Method Not Allowed";408->"Request Timeout";411->"Length Required";413->"Payload Too Large"
             415->"Unsupported Media Type";429->"Too Many Requests";431->"Request Header Fields Too Large"
-            503->"Service Unavailable";else->"Internal Server Error"
+            502->"Bad Gateway";503->"Service Unavailable";else->"Internal Server Error"
         }
         sentHeaders=true
         write(buildString {
@@ -168,6 +169,19 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             eventStream=true
             event(answer.message("",first=true,report=request.usage))
         }
+        var parser:ToolOutput?=null
+        fun output():ToolOutput=parser ?: ToolOutput(request.tools,job.toolFormat,{part->
+            if(request.streaming) {
+                openEvents();event(answer.message(part,report=request.usage))
+            } else {
+                if(text.length+part.length>16*MiB) throw ApiFault(413,"output_too_large","单次回复过大，请使用流式请求。")
+                text.append(part)
+            }
+        },{call,index->
+            if(request.streaming) {
+                openEvents();event(answer.message(report=request.usage,calls=listOf(call),callIndex=index))
+            }
+        }).also {parser=it}
         try {
             // Catch disconnects during a long prefill, also for non-streaming clients.
             socket.soTimeout=0
@@ -178,14 +192,7 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
                 if(job.started && request.streaming) openEvents()
                 val next=job.chunks.poll(160,TimeUnit.MILLISECONDS)
                 if(next!=null) {
-                    if(request.streaming) {
-                        openEvents()
-                        event(answer.message(next,report=request.usage))
-                    } else {
-                        if(text.length+next.length>16*MiB)
-                            throw ApiFault(413,"output_too_large","单次回复过大，请使用流式请求。")
-                        text.append(next)
-                    }
+                    output().push(next)
                     last=SystemClock.elapsedRealtime()
                 } else if(eventStream && SystemClock.elapsedRealtime()-last>=8000) {
                     write(": keep-alive\n\n")
@@ -195,13 +202,17 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             }
             job.failure?.let { throw it }
             val stats=job.result ?: unavailable()
-            val reason=if(stats.eos || stats.stopped || job.match) "stop" else "length"
+            output().push("",final=true)
+            val calls=output().calls
+            request.tools.verify(calls)
+            val reason=if(calls.isNotEmpty()) "tool_calls" else if(stats.eos || stats.stopped || job.match) "stop" else "length"
             if(request.streaming) {
                 openEvents()
                 event(answer.message(finish=reason,report=request.usage))
                 if(request.usage) event(answer.message(stats=stats))
                 event("[DONE]")
-            } else json(answer.message(text.toString(),finish=reason,stats=stats,stream=false))
+            } else json(answer.message(text.toString().takeUnless{it.isEmpty() && calls.isNotEmpty()},
+                finish=reason,stats=stats,stream=false,calls=calls))
             server.completed(socket.inetAddress!=socket.localAddress)
         } finally {
             if(!job.done) server.cancelJob(job)

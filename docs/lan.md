@@ -1,6 +1,6 @@
 # 用局域网设备调用手机上的模型
 
-StellaLink 0.4.0 提供 [Chat Completions](https://platform.openai.com/docs/api-reference/chat/create) 和[模型列表](https://platform.openai.com/docs/api-reference/models/list)的文本子集。客户端连接手机，推理和模型文件留在手机。使用手机生成的密钥即可，无需向外部推理平台申请密钥。
+StellaLink 0.7.0 提供 [Chat Completions](https://platform.openai.com/docs/api-reference/chat/create)、原生 OpenAI 函数调用和[模型列表](https://platform.openai.com/docs/api-reference/models/list)。客户端连接手机，推理和模型文件留在手机。使用手机生成的密钥即可，无需向外部推理平台申请密钥。
 
 ## 连接步骤
 
@@ -88,16 +88,96 @@ print()
 | 字段 | 行为 |
 | --- | --- |
 | `model` | 必填，与模型列表返回的 ID 一致 |
-| `messages` | 必填，1 至 4096 条。开头可有 `system`、`developer`，后接 `user` 和 `assistant`，最后一条为 `user`。内容支持字符串及 `type=text` 的纯文本数组 |
+| `messages` | 必填，1 至 4096 条。开头可有 `system`、`developer`，后接 `user`、`assistant`、`tool`；最后一条为 `user` 或完整工具结果的 `tool`。普通内容支持字符串及 `type=text` 的纯文本数组 |
+| `tools` | 最多 128 个 `type: "function"` 工具。function 包含 name、可选 description 和 parameters JSON Schema；省略 parameters 表示无参数。根 schema 必须是 object |
+| `tool_choice` | 默认有工具时 auto、否则 none。支持 auto、none、required、`{"type":"function","function":{"name":"函数名"}}`；指定名称必须已定义 |
+| `parallel_tool_calls` | 可选布尔值，默认 true；false 限制本轮最多一个调用 |
 | `max_tokens` 或 `max_completion_tokens` | 可选，正整数。两者选其一，还受手机输出上限和模型剩余上下文限制 |
 | `temperature` | 0 至 2，省略时沿用手机设置。0 使用贪心解码 |
 | `top_p`、`seed` | 前者为 0 至 1，默认 0.9，在最多 40 个候选中采样。后者为可选 32 位有符号整数 |
 | `stop` | 字符串或最多 4 个字符串组成的数组，单个长度为 1 至 256 个 UTF-16 代码单元。跨输出片段生效，停止词从正文中移除 |
 | `stream`、`stream_options.include_usage` | 流式开关默认关闭。打开后可额外请求结束前的用量事件 |
 
-每次调用都由客户端发送本轮需要的完整历史。请求使用当前模型实际加载的计算路径和上下文。远端无法切换手机模型、驱动或持久化偏好。支持思考开关的模板使用直接回答模式。模型自行生成的开头 `<think>…</think>` 会在发送 JSON 或 SSE 前过滤，词元仍计入生成额度。若额度在思考结束前用完，正文可能为空。每次只生成一条回答。当前不支持图像、工具调用、结构化输出、Responses API 或嵌入向量接口。未列出的参数没有兼容性保证。
+每次调用都由客户端发送本轮需要的完整历史。请求使用当前模型实际加载的计算路径和上下文。远端无法切换手机模型、驱动或持久化偏好。支持思考开关的模板使用直接回答模式。模型自行生成的开头 `<think>…</think>` 会在发送 JSON 或 SSE 前过滤，词元仍计入生成额度。若额度在思考结束前用完，正文可能为空。每次只生成一条回答。当前不支持图像、结构化输出、Responses API 或嵌入向量接口。未列出的参数没有兼容性保证。
 
-流式回复先给角色，再给 `delta.content`。结束原因可能为 `stop` 或 `length`。请求了用量统计时，结束原因之后追加一条 `choices` 为空的统计事件，最后是 `data: [DONE]`。没有新内容时每约 8 秒发送 SSE 注释作为保活。流开始后如收到 `error` 对象，应将本次结果视为未完成。用量按引擎实际编码和生成的词元统计，可能包含被移除的停止词。
+流式回复先给角色，再给 `delta.content` 或带 index 的 `delta.tool_calls`。完整工具调用校验后一起发送 name 和 JSON arguments；普通文本仍逐段发送，半截工具标记不会混进正文。客户端应按 index 累积字段，不依赖固定分块。结束原因为 tool_calls、stop 或 length。请求用量统计时，结束原因之后追加 choices 为空的统计事件，最后是 `data: [DONE]`。没有新内容时每约 8 秒发送 SSE 注释保活。流开始后收到 error，应将本次结果视为未完成，不执行已收到的调用。用量按实际编码和生成的词元统计，可能包含被移除的停止词及工具标记。
+
+## Agent / Tool Calling
+
+OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需选 **OpenAI-compatible Chat Completions** 后端，不是 Responses 后端。MCP 工具由客户端 Agent 转成 function 定义并自行执行；本服务不是 MCP Server，不连接任意 MCP 地址，也不在手机上执行模型输出。
+
+### 工具历史与校验
+
+- assistant.tool_calls 的每项包含唯一 id、`type: "function"`、function.name 和**字符串形式**的 function.arguments（有效 JSON 对象）。有调用时 assistant.content 可省略、为空或 null。
+- 执行后为每个 ID 添加 `{"role":"tool","tool_call_id":"call_…","content":"结果文本"}`。必须补齐全部结果再继续 user/assistant 消息；可以乱序提交，模板会按原调用顺序排列。孤立、重复、遗漏 ID 返回 400。
+- 函数名为 1–64 位字母、数字、下划线或连字符；描述最多 8192 字符；单个 schema / 参数 JSON 最多 65536 字符；每条历史及每轮输出最多 64 个调用。仍限制 JSON 12 层、32768 个值、8 MiB 请求体，并拒绝重复键和非法 UTF-8。输入仍受模型实际上下文限制。
+- schema 仅作提示并校验基础结构，**没有 JSON Schema 约束解码**，strict:true 返回 400。客户端必须复核参数类型、范围、必填项和权限，禁止直接 eval/执行模型输出。工具定义不会触发下载或执行代码。
+- auto 允许自然语言回答；none 不注入可用工具且关闭输出调用解析；required / 指定函数会提示并后置核验。没有合法调用时返回 502 `tool_choice_not_satisfied`，不会伪造调用。parallel_tool_calls:false 违反时也返回 502；这些并非语法约束。
+- 非法、未结束、超长调用块、未知函数、非对象 arguments 安全保留为普通文本。auto 下可以返回该文本；required 下仍需上述后置核验。SSE 的 error + [DONE] 表示失败，不能只看 HTTP 200，必须等流完整结束后再决定是否执行。
+
+### 模型模板
+
+| 家族 | 模型侧格式 |
+| --- | --- |
+| Qwen3 / Qwen2.5 | system 中 tools，assistant 中 `<tool_call>{"name":…, "arguments":{…}}</tool_call>`，连续工具结果合并为 user 中多个 tool_response |
+| Qwen3.5 / MoE | 同样有 tools / tool_call / tool_response，但调用内部是 `<function=…>` 和 `<parameter=…>`，**不是 Qwen3 的 JSON 内文**；按 schema 区分字符串和其他 JSON 类型 |
+| DeepSeek V4.1 | 原生 `｜DSML｜ calls/invoke/parameter`，string 属性区分文本与 JSON；结果为 tool_result，system 使用模型控制词元 |
+| Llama 3 系列 | Meta JSON 模式 `{"name":…, "parameters":{…}}`，结果角色 ipython；不启用 Python 执行。不同尺寸/微调版能力不等 |
+| 其他已支持文本架构 | 保留家族聊天模板，加入明确的通用文本工具协议；不声称有原生工具训练支持 |
+
+参考：[Qwen3](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)、[Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/tokenizer_config.json)、[Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/chat_template.jinja)、[DeepSeek V4.1](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/chat_template.jinja)、[Meta Llama](https://www.llama.com/docs/model-cards-and-prompt-formats/llama3_1/) 官方模板。这是适配范围，不等于每个模型都已在手机验证，实测见 [phone.md](phone.md)。XML 模板不支持参数名含对应标签分隔符；不支持带命名空间的工具扩展。
+
+### 最小 Python 闭环
+
+安装 openai、httpx，准备本次手机导出的公有证书。工具只返回本机固定演示数据，不查询真实天气、不执行模型生成的代码。
+
+```python
+import getpass
+import json
+import ssl
+import httpx
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=input("手机 HTTPS 地址（含 /v1）: ").strip(),
+    api_key=getpass.getpass("本次服务密钥: "),
+    http_client=httpx.Client(verify=ssl.create_default_context(cafile="StellaLink.pem"),
+                            trust_env=False, timeout=600),
+    max_retries=0,
+)
+model = client.models.list().data[0].id
+tools = [{"type": "function", "function": {
+    "name": "lookup_weather", "description": "Read the demo weather and observation code",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                   "required": ["city"]}
+}}]
+messages = [{"role": "user", "content":
+             "Call lookup_weather for Paris, then report its temperature and observation code."}]
+for _ in range(4):  # Bound the loop; only execute allowlisted functions.
+    reply = client.chat.completions.create(model=model, messages=messages, tools=tools,
+                                           tool_choice="auto", temperature=0, max_tokens=256)
+    choice = reply.choices[0]
+    message = choice.message
+    if choice.finish_reason != "tool_calls":
+        if choice.finish_reason == "length":
+            raise RuntimeError("Truncated response; do not execute partial calls")
+        print(message.content or "")
+        break
+    messages.append(message.model_dump(exclude_none=True))
+    for call in message.tool_calls or []:
+        args = json.loads(call.function.arguments)
+        if (call.function.name != "lookup_weather" or not isinstance(args, dict)
+                or set(args) != {"city"} or not isinstance(args["city"], str)):
+            raise ValueError("Unexpected tool or invalid arguments")
+        result = {"city": args["city"], "temperature_c": 29, "observation_code": "ZX-731"}
+        messages.append({"role": "tool", "tool_call_id": call.id,
+                         "content": json.dumps(result, ensure_ascii=False)})
+else:
+    raise RuntimeError("Agent exceeded its iteration limit")
+client.close()
+```
+
+使用 stream=True 时，按 delta.tool_calls 的 index 拼接 id、function.name、function.arguments，保留 delta.content。收到 finish_reason == "tool_calls" 且流正常结束后再执行，不要边收参数边执行。可传 `stream_options={"include_usage": True}`。把完整 assistant 消息和对应工具结果追加到下一轮 messages。
 
 ## 控制和隐私
 

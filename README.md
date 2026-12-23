@@ -47,7 +47,7 @@
 | DeepSeek | R1 Distill 的适配 Qwen / Llama 布局。V4.1 Flash 1214 为实验性纯文本，限定 [Unsloth UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_S) 的合并单文件布局 |
 | 其他公开仓库 | 可以搜索、检查和下载。未通过检查的完整文件保留在下载目录中 |
 
-暂不支持需要登录或额外授权的仓库、直接加载 safetensors、图像输入、工具调用和任意架构的自动转换。仓库可能漏标 GGUF，找不到时可以关闭标签筛选或直接粘贴仓库链接。详细行为见[搜索下载说明](docs/downloads.md)。
+暂不支持需要登录或额外授权的仓库、直接加载 safetensors、图像输入、服务器自动执行工具和任意架构的自动转换。0.7.0 的局域网 API 支持 OpenAI Tool Calling，由客户端 Agent 校验并执行工具，详见[Agent 接入](docs/lan.md#agent--tool-calling)。仓库可能漏标 GGUF，找不到时可以关闭标签筛选或直接粘贴仓库链接。详细行为见[搜索下载说明](docs/downloads.md)。
 
 ## 自定义推理
 

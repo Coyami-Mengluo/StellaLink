@@ -13,6 +13,7 @@ class Tokenizer {
     std::unordered_map<uint64_t,Merge> ranks;
     std::array<int,256> initial;
     std::vector<int> controls;
+    std::unordered_map<std::string,int> toolText;
     std::vector<int> stops;
     Floats spmScores;
     std::vector<std::string> spellings;

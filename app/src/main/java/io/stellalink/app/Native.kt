@@ -56,15 +56,27 @@ internal object ChatTemplate {
     private val smolRegex=Pattern.compile(
         """\p{N}|'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
     )
+    private val toolMarkers=Pattern.compile("<tool_call>|</tool_call>|<tool_response>|</tool_response>|｜DSML｜")
     fun encode(turns:List<Turn>,thinking:Boolean,deep:Boolean=false,system:String=""):Prompt =
-        format(turns,thinking,system,if(deep) ChatKind.DEEP else ChatKind.QWEN,SplitKind.QWEN,false)
+        format(messages(turns),thinking,system,if(deep) ChatKind.DEEP else ChatKind.QWEN,SplitKind.QWEN,false)
 
     fun forModel(model:Model,turns:List<Turn>,thinking:Boolean,system:String=""):Prompt =
-        format(turns,thinking && model.thoughtControl,system,model.chatKind,model.splitKind,model.addBos)
+        format(messages(turns),thinking && model.thoughtControl,system,model.chatKind,model.splitKind,model.addBos)
 
-    private fun format(turns:List<Turn>,thinking:Boolean,system:String,kind:ChatKind,split:SplitKind,bos:Boolean):Prompt {
-        require(turns.isNotEmpty() && turns.last().user) {"请输入问题"}
-        if(kind==ChatKind.DEEP) return deepPrompt(turns,system,thinking)
+    private fun messages(turns:List<Turn>)=turns.map {
+        ApiMessage(if(it.user) "user" else "assistant",if(it.user) it.text else it.replyParts().body)
+    }
+
+    fun forApi(model:Model,request:ApiChat):Prompt {
+        if(request.tools.definitions.isEmpty() && request.messages.none{it.calls.isNotEmpty() || it.role=="tool"})
+            return forModel(model,request.turns,false,request.system)
+        val prepared=ToolPrompt.prepare(request,model.toolFormat())
+        return format(prepared.second,false,prepared.first,model.chatKind,model.splitKind,model.addBos,true)
+    }
+
+    private fun format(turns:List<ApiMessage>,thinking:Boolean,system:String,kind:ChatKind,split:SplitKind,bos:Boolean,tools:Boolean=false):Prompt {
+        require(turns.isNotEmpty() && turns.last().role!="assistant") {"请输入问题"}
+        if(kind==ChatKind.DEEP) return deepPrompt(turns,system,thinking,tools)
         val data=ByteArrayOutputStream()
         val cuts=Cuts()
         val pattern=when(split) {
@@ -80,7 +92,7 @@ internal object ChatTemplate {
             data.write(raw)
             cuts.add(data.size())
         }
-        fun part(text:String) {
+        fun plainPart(text:String) {
             require(text.length<=MAX_BYTES) {"对话文本超过 16 MiB，请新建对话"}
             if(split==SplitKind.SPM) return emit(text)
             val m=pattern.matcher(text)
@@ -91,6 +103,15 @@ internal object ChatTemplate {
                 start=m.end()
             }
             if(start<text.length) emit(text.substring(start))
+        }
+        fun part(text:String) {
+            if(!tools) return plainPart(text)
+            val m=toolMarkers.matcher(text)
+            var at=0
+            while(m.find()) {
+                plainPart(text.substring(at,m.start()));emit(m.group());at=m.end()
+            }
+            plainPart(text.substring(at))
         }
         fun emptyThought() {
             cuts.add(-3);part("\n\n")
@@ -144,12 +165,12 @@ internal object ChatTemplate {
         var first=true
         for(turn in turns) {
             if(turn.text.isBlank()) continue
-            var content=if(turn.user) turn.text else turn.replyParts().body
-            if(first && turn.user && foldSystem && system.isNotBlank()) {
+            var content=turn.text
+            if(first && turn.role=="user" && foldSystem && system.isNotBlank()) {
                 content=if(kind==ChatKind.INST) "<<SYS>>\n"+system+"\n<</SYS>>\n\n"+content
                     else system+"\n\n"+content
             }
-            message(if(turn.user) "user" else "assistant",content)
+            message(turn.role,content)
             first=false
         }
         when(kind) {
@@ -171,7 +192,7 @@ internal object ChatTemplate {
     private val deepWords=Pattern.compile(
         """[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+|."""
     )
-    private fun deepPrompt(turns:List<Turn>,system:String,thinking:Boolean):Prompt {
+    private fun deepPrompt(turns:List<ApiMessage>,system:String,thinking:Boolean,tools:Boolean=false):Prompt {
         val data=ByteArrayOutputStream()
         val cuts=Cuts().apply{add(-5)}
         fun segment(text:String) {
@@ -184,7 +205,7 @@ internal object ChatTemplate {
             val matcher=deepWords.matcher(text)
             while(matcher.find()) segment(matcher.group())
         }
-        fun part(text:String) {
+        fun plainPart(text:String) {
             require(text.length<=MAX_BYTES) { "对话文本超过 16 MiB，请新建对话" }
             val matcher=deepRuns.matcher(text)
             var first=0
@@ -195,17 +216,27 @@ internal object ChatTemplate {
             }
             if(first<text.length) words(text.substring(first))
         }
+        fun part(text:String) {
+            if(!tools) return plainPart(text)
+            val m=toolMarkers.matcher(text)
+            var at=0
+            while(m.find()) {
+                plainPart(text.substring(at,m.start()));segment(m.group());at=m.end()
+            }
+            plainPart(text.substring(at))
+        }
+        if(tools && system.isNotBlank()) cuts.add(-7)
         if(thinking) part("Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
         if(system.isNotBlank()) part(system)
         for((index,turn) in turns.withIndex()) {
             if(turn.text.isBlank()) continue
-            if(turn.user) {
+            if(turn.role=="user") {
                 cuts.add(-1)
                 part(turn.text)
                 cuts.add(-2)
                 cuts.add(if(thinking && index==turns.lastIndex) -3 else -4)
             } else {
-                part(turn.replyParts().body)
+                part(turn.text)
                 cuts.add(-6)
             }
         }

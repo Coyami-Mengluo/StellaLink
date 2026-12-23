@@ -351,7 +351,8 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
             }
             var held=SystemClock.elapsedRealtime()
             val request=job.request
-            val prompt=ChatTemplate.forModel(model,request.turns,false,request.system)
+            val prompt=ChatTemplate.forApi(model,request)
+            job.toolFormat=model.toolFormat()
             val limit=request.requestedLimit?.let {
                 if(config.limit>0) minOf(config.limit,it) else it
             } ?: config.limit
