@@ -94,7 +94,7 @@ import java.util.Locale
     var output by rememberSaveable {mutableStateOf(defaults.limit.toString())}
     var cache by rememberSaveable {mutableStateOf(defaults.cacheMiB.toString())}
     var cpu by rememberSaveable {mutableStateOf(defaults.threads.toString())}
-    var kv by rememberSaveable {mutableStateOf(defaults.kvMode)}
+    var kv by rememberSaveable {mutableStateOf(initial.kvMode)}
     var gpu by rememberSaveable {mutableIntStateOf(initial.gpu)}
     var dotOnly by rememberSaveable {mutableStateOf(defaults.dotOnly)}
     var temp by rememberSaveable {mutableFloatStateOf(defaults.temperature)}
@@ -174,9 +174,10 @@ import java.util.Locale
             Column {
                 Heading("KV 缓存")
                 Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    for(mode in KvMode.entries) FilterChip(kv==mode,{kv=mode},label={Text(mode.label)})
+                    for(mode in KvMode.entries) FilterChip(kv==mode,{kv=mode},
+                        enabled=model?.qwen4!=true || mode==KvMode.RAM,label={Text(mode.label)})
                 }
-                Hint(when(kv) {
+                Hint(if(model?.qwen4==true) "Qwen4 \u5f53\u524d\u81ea\u7814 CPU \u8def\u5f84\u4ec5\u652f\u6301\u5185\u5b58 KV\u3002\u4e0d\u4f1a\u4f7f\u7528\u624b\u673a\u5b58\u50a8\u6269\u5c55\u4e0a\u4e0b\u6587\uff0c\u8d85\u51fa\u5185\u5b58\u9884\u7b97\u65f6\u8bf7\u7f29\u77ed\u4e0a\u4e0b\u6587\u3002" else when(kv) {
                     KvMode.AUTO -> "内存放不下完整 KV 缓存时，使用手机存储。"
                     KvMode.RAM -> "KV 缓存只用内存。超过预算时需要缩短上下文。"
                     KvMode.STORAGE -> "用手机存储保留 KV，按需读回内存。长文本会增加读写和耗时，释放模型后回收空间。"
@@ -237,7 +238,7 @@ import java.util.Locale
                 val reset=Config()
                 context=reset.context.toString();output=reset.limit.toString()
                 cpu=reset.threads.toString();cache=reset.cacheMiB.toString()
-                gpu=reset.gpu;gpuLimit=reset.gpuKvLimit.toString();temp=reset.temperature;think=reset.thinking;kv=reset.kvMode;dotOnly=reset.dotOnly
+                gpu=reset.gpu;gpuLimit=reset.gpuKvLimit.toString();temp=reset.temperature;think=reset.thinking;kv=if(model?.qwen4==true) KvMode.RAM else reset.kvMode;dotOnly=reset.dotOnly
             }) {Text("恢复默认")}
             StarButton("应用设置",Modifier.weight(1f),enabled=valid && !state.busy) {
                 if(model==null) studio.settings(c) else studio.profile(model,c)
