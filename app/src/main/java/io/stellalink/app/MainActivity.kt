@@ -37,6 +37,7 @@ import kotlinx.coroutines.delay
 class MainActivity : ComponentActivity() {
     private val studio by viewModels<Studio>()
     private val discover by viewModels<Discover>()
+    private val updates by viewModels<AppUpdates>()
     override fun onNewIntent(intent:Intent) {
         super.onNewIntent(intent)
         if(intent.getBooleanExtra("downloads",false)) studio.catalog(true)
@@ -49,10 +50,11 @@ class MainActivity : ComponentActivity() {
             studio.catalog(true)
         if(savedInstanceState==null && intent.getBooleanExtra("api",false))
             studio.navigate(Page.DEVICE)
-        setContent { StellaTheme { StudioScreen(studio,discover) } }
+        setContent { StellaTheme { StudioScreen(studio,discover,updates) } }
     }
     override fun onStart() {
         super.onStart()
+        updates.foreground()
         studio.refresh()
     }
     override fun onStop() {
@@ -75,7 +77,9 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable private fun StudioScreen(studio:Studio,discover:Discover) {
+@Composable private fun StudioScreen(studio:Studio,discover:Discover,updates:AppUpdates) {
+    val update by updates.state.collectAsStateWithLifecycle()
+    var showUpdate by rememberSaveable {mutableStateOf(false)}
     val state by studio.state.collectAsStateWithLifecycle()
     val lan by studio.lan.state.collectAsStateWithLifecycle()
     var settings by rememberSaveable { mutableStateOf(false) }
@@ -128,6 +132,8 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
                         Tool(Mark.History,"历史对话",!state.busy){history=true}
                         Tool(Mark.New,"新建对话",!state.busy){focus.clearFocus();studio.fresh()}
                     }
+                    if(update.hasUpdate || state.page==Page.DEVICE) Tool(Mark.Download,
+                        if(update.hasUpdate) "发现应用更新" else "应用更新") {focus.clearFocus();showUpdate=true}
                     if(state.page==Page.DEVICE) Tool(Mark.Refresh,"重新检测",!state.busy&&!state.probing) {
                         studio.refresh()
                         studio.probe()
@@ -140,7 +146,12 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
                             when(state.page) {
                                 Page.CHAT->ChatScreen(state,studio,pick,{studio.catalog()},{studio.catalog(true)},{settings=true})
                                 Page.MODELS->Models(state,studio,discover,pick)
-                                Page.DEVICE->DeviceScreen(state,studio)
+                                Page.DEVICE->DeviceScreen(state,studio) {
+                                    UpdateEntry(update) {
+                                        showUpdate=true
+                                        if(!update.hasUpdate && !update.busy) updates.checkNow()
+                                    }
+                                }
                             }
                         }
                     }
@@ -154,6 +165,7 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
             SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=if(keyboard) 8.dp else 72.dp))
         }
     }
+    if(showUpdate) UpdateSheet(updates,state,lan.enabled){showUpdate=false}
     if(settings) Preferences(state,studio,if(state.page==Page.MODELS) null else state.loaded){settings=false}
     if(history) History(state,studio){history=false}
 }

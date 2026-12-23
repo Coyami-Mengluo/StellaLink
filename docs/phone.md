@@ -4,6 +4,8 @@
 
 ## 复测
 
+以下命令用于独立的调试测试设备。已经安装正式签名包的手机不能直接覆盖安装其他密钥的调试包。请保留原应用，并使用签名匹配的测试构建或另一台测试设备。
+
 ```powershell
 .\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest
 adb -d install -r app/build/outputs/apk/debug/app-debug.apk
@@ -29,9 +31,25 @@ adb -d shell am instrument -w -r -e class io.stellalink.app.PhoneTest,io.stellal
 | DeepPhoneTest | 单文件 DeepSeek 的真实读取、取消与中文问答 |
 | FoldTest | 在已解锁的手机上重建 Activity，核对单独配置、路径切换、加载状态、草稿和会话标识 |
 | CompatibilityPhoneTest | 旧模型目录迁移、模板、驱动可选项、通用工作组、完整 1214 的两个输出层 |
+| UpdatePhoneTest | 发布信息、版本、摘要、签名、重定向和安装授权范围 |
+| UpgradePhoneTest / UpdateIntegrationTest | 显式启用的覆盖安装、脱机候选包检查与正式发行附件验证 |
 | CorpusPhoneTest | 用明确指定的临时样本检查真实文件、分词、重置、混合注意力状态和多条计算路径 |
 
 网络测试仅使用公开检索词及临时文件。运行前请确认网络、温度和可用空间。完整 DeepSeek 长输入可能持续很久。所有速度数字只对应记录的配置，不代表最大可达速度。
+
+## 0.6.0 正式签名和应用更新
+
+标准 arm64-v8a 发布包的 Android 版本代码为 6，大小为 23,268,956 字节。手机上已安装的 APK 和发布附件 SHA-256 均为 `8478c44b6053e69253429d1aeaa3f98c86ef2dd79440af9ebac39b915abb7bd6`。通过 APK v3 签名和 16 KiB 对齐校验。Android lint 报告 0 个错误、8 条关于目标 SDK、库版本和 ChromeOS ABI 的警告。此版的 `libstellalink.so` 与下方 0.5.0 记录对应的文件哈希相同。
+
+- 先在安装了旧签名版本的手机内检查候选包。正式签名和轮换历史通过，改写缓存副本后校验失败。另一份摘要正确但使用无关密钥的测试包也被拒绝。
+- 从 0.5.0 使用 ADB 覆盖安装 0.6.0。Android 记录了前后两张证书，当前证书已切换。对比应用 UID、推理设置、模型目录和会话文件摘要均一致。4 个模型的持久授权可以继续打开原文件，文件描述符报告的长度一致。未重新复制或计算全部模型权重的摘要。
+- 升级检查和 6 项更新器用例共 **7/7** 通过。覆盖版本比较、草稿和预发布过滤、请求重定向、清单回退、签名历史、取消和损坏数据、安装文件的只读授权。安装动作仍需使用者在 Android 确认。
+- 标准应用的基础、兼容性、GPU 上限与新会话测试 **20/20** 通过。Qwen3 在通用工作组回答“北京”，完整 DeepSeek 1214 在 Vulkan 和 ARM 计算图两种输出层下都答出 `1+1=2`。其中一次长时间停在后台，移回前台后继续完成。此轮只比较功能，不据此推算速度。
+- 使用下文同一组 11 份 GGUF，在 CPU、Vulkan 自动选择、通用工作组和输出层分别复测，**44/44** 组通过。Qwen3.5 混合注意力另测了对话复用与超过 GPU 缓存后的转移，追问答出“巴黎”，353 个输入词元的用例转至 CPU 后答出“北京”。通用工作组是在上述小米手机上指定的，尚未使用 Adreno 830 实机验证。
+
+维护者可以分别用 `UpgradePhoneTest#beforeUpgrade` 加 `-e upgrade record` 和 `UpgradePhoneTest#afterUpgrade` 加 `-e upgrade verify` 在已安装匹配签名测试包的手机上对比升级前后状态。轮换时可另加 `-e rotate yes`。请先在旧版本记录状态，再覆盖安装新版和签名匹配的测试包，最后核验。仅需要测试 APK、应用和已导入模型，摘要比较在手机上完成。
+
+公开发布后，`UpdateIntegrationTest#publicRelease` 加 `-e upgrade public` 可以核对最新正式版和安装包。如果远端较新，会下载并验证后删除测试副本。另用 `UpdateIntegrationTest#publicAssets` 加 `-e upgrade assets` 可强制走备用清单，完整读取发行附件并核对 SHA-256。两项均需加 `-e version 0.6.0 -e sha256 <该版APK的SHA-256>`，按目标版本替换。两项都不会授权安装或更改系统设置。
 
 ## 0.5.0 模型和硬件兼容性复测
 

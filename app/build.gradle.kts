@@ -21,8 +21,8 @@ android {
         applicationId = "io.stellalink.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.6.0"
         ndk { abiFilters += (providers.gradleProperty("dmxAbis").orNull ?: "arm64-v8a").split(",") }
         externalNativeBuild {
             cmake {
@@ -49,6 +49,7 @@ tasks.named("preBuild") { dependsOn(packageNotices) }
 kotlin { jvmToolchain(17) }
 
 dependencies {
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))

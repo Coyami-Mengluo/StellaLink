@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Only the user can grant this and confirm an update with Android. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
@@ -19,6 +21,12 @@
         android:theme="@style/Theme.StellaLink"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false">
+        <provider android:name=".UpdateFiles"
+            android:authorities="${applicationId}.updates"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
         <service android:name=".TransferService" android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service android:name=".LanService" android:exported="false"

@@ -131,7 +131,7 @@ import androidx.compose.ui.unit.sp
     }
 }
 
-@Composable internal fun DeviceScreen(state:Screen,studio:Studio,side:Boolean=false) {
+@Composable internal fun DeviceScreen(state:Screen,studio:Studio,side:Boolean=false,updateEntry:@Composable ()->Unit={}) {
     val m=state.memory
     val model=state.loaded
     val last=state.metrics
@@ -139,7 +139,10 @@ import androidx.compose.ui.unit.sp
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp,8.dp,16.dp,20.dp),
         verticalArrangement=Arrangement.spacedBy(14.dp)) {
         if(side) Heading("运行概况",Modifier.padding(4.dp))
-        if(!side) LanPanel(state,studio)
+        if(!side) {
+            LanPanel(state,studio)
+            updateEntry()
+        }
         Panel {
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Dot(if(m.heat<2) palette.secondary else palette.error)
@@ -223,7 +226,7 @@ import androidx.compose.ui.unit.sp
             Panel {
                 Heading("StellaLink  ·  星之连结")
                 Hint("v${BuildConfig.VERSION_NAME}  ·  arm64  ·  Apache 2.0")
-                Hint("搜索和下载模型时联网。生成回复只用本机算力。")
+                Hint("搜索、下载和检查更新时联网。生成回复只用本机算力。")
                 Hint("对话仅保存在应用本地，清除应用数据将删除记录。模型原文件由你管理。")
             }
         }
