@@ -86,3 +86,8 @@ if(STELLA_PHONE_TOOLS)
   add_executable(stella-q4-kernels q4_kernel_probe.cpp q4_layout.cpp gguf.cpp formats.cpp math.cpp dot.cpp i8mm.cpp sme2.cpp)
   target_compile_options(stella-q4-kernels PRIVATE -O3 -Wall -Wextra -ffp-contract=fast)
 endif()
+
+if(STELLA_PHONE_TOOLS)
+  add_executable(stella-q4-storage-tests q4_storage_tests.cpp gguf.cpp)
+  target_compile_options(stella-q4-storage-tests PRIVATE -O2 -Wall -Wextra)
+endif()
