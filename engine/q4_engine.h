@@ -1,6 +1,7 @@
 #pragma once
 #include "engine.h"
 #include "q4_layout.h"
+#include "q4_storage.h"
 namespace stella::q4 {
 using Trace = std::function<void(std::string_view, int, const float *, size_t)>;
 class TextEngine final : public Session {
@@ -16,6 +17,7 @@ class TextEngine final : public Session {
     void clear() override;
     std::string backend() const override;
     void setTrace(Trace callback);
+    StorageStats storageStats() const;
     const Floats &evaluate(std::span<const int> tokens,
                            bool final = true); // bounded diagnostic path; same CPU graph
 };

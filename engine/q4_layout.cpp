@@ -124,7 +124,8 @@ void Layout::parse(bool readVocab) {
     check(strings["general.architecture"] == "qwen4exp", "Not a Qwen4 text model");
     auto get = [&](std::string key, int lo, int hi, int def = -1) {
         double d = nums.contains(key) ? nums.at(key) : def;
-        check(std::isfinite(d) && d >= lo && d <= hi && d == std::floor(d), "Invalid Qwen4 metadata: " + key);
+        check(std::isfinite(d) && d >= lo && d <= hi && d == std::floor(d),
+              "Invalid Qwen4 metadata: " + key);
         return int(d);
     };
     const std::string p = "qwen4exp.";
@@ -135,7 +136,8 @@ void Layout::parse(bool readVocab) {
     check(get("split.count", 0, 65536, 0) <= 1, "Import the complete merged Qwen4 file");
     check(strings["tokenizer.ggml.model"] == "gpt2" && strings["tokenizer.ggml.pre"] == "qwen4",
           "Unsupported Qwen4 tokenizer");
-    check(vocabSize >= 256 && (!readVocab || vocab.kinds.empty() || vocab.kinds.size() == size_t(vocabSize)),
+    check(vocabSize >= 256 &&
+              (!readVocab || vocab.kinds.empty() || vocab.kinds.size() == size_t(vocabSize)),
           "Qwen4 vocabulary mismatch");
     vocab.chat = static_cast<Chat>(10);
     vocab.split = static_cast<Split>(6);
@@ -153,7 +155,8 @@ void Layout::parse(bool readVocab) {
     heads = g("attention.head_count", 1, 256);
     kvHeads = g("attention.head_count_kv", 1, heads);
     head = g("attention.key_length", 16, 512);
-    check(head == g("attention.value_length", 16, 512) && heads % kvHeads == 0, "Invalid Qwen4 KV heads");
+    check(head == g("attention.value_length", 16, 512) && heads % kvHeads == 0,
+          "Invalid Qwen4 KV heads");
     rot = g("rope.dimension_count", 2, head);
     check(rot % 2 == 0 && dim % 32 == 0, "Invalid Qwen4 RoPE dimensions");
     hc = g("hyper_connection.count", 2, 32);
@@ -175,18 +178,21 @@ void Layout::parse(bool readVocab) {
     check(rot <= idxDim, "Qwen4 indexer RoPE exceeds its head");
     epsilon = number("attention.layer_norm_rms_epsilon", 0);
     theta = number("rope.freq_base", 10000);
-    check(epsilon > 0 && epsilon < .1f && theta >= 100 && theta <= 1e10f, "Invalid Qwen4 numeric scale");
+    check(epsilon > 0 && epsilon < .1f && theta >= 100 && theta <= 1e10f,
+          "Invalid Qwen4 numeric scale");
     attentionScale = number("attention.scale", 0);
     if (attentionScale == 0)
         attentionScale = 1 / std::sqrt(float(head));
     check(std::isfinite(attentionScale) && attentionScale > 0 && attentionScale < 100,
           "Invalid Qwen4 attention scale");
-    check(number("expert_weights_scale", 1) == 1, "Non-default Qwen4 expert weight scaling is not supported");
+    check(number("expert_weights_scale", 1) == 1,
+          "Non-default Qwen4 expert weight scaling is not supported");
     check(number("expert_weights_norm", 1) == 1, "Qwen4 routed weights must be normalized");
     check(number("rope.scaling.factor", 1) == 1, "Non-default Qwen4 RoPE scaling is not supported");
     auto scale = strings[p + "rope.scaling.type"];
     check(scale.empty() || scale == "none", "Unsupported Qwen4 RoPE scaling");
-    auto rec = arrays[p + "attention.recurrent_layers"], pools = arrays[p + "attention.compress_ratios"];
+    auto rec = arrays[p + "attention.recurrent_layers"],
+         pools = arrays[p + "attention.compress_ratios"];
     if (rec.empty()) {
         int interval = g("full_attention_interval", 1, layers, 4);
         for (int i = 0; i < totalLayers; i++)
@@ -220,7 +226,8 @@ void Layout::parse(bool readVocab) {
                   sizes.size() == offsets.size(),
               "Qwen4 PLE hash metadata is incomplete");
         for (int i = 0; i < pleHeads; i++) {
-            check(sizes[i] > 0 && offsets[i] <= INT32_MAX && sizes[i] <= uint64_t(INT32_MAX) - offsets[i],
+            check(sizes[i] > 0 && offsets[i] <= INT32_MAX &&
+                      sizes[i] <= uint64_t(INT32_MAX) - offsets[i],
                   "Qwen4 PLE range overflow");
             for (int j = 0; j < i; j++)
                 check(offsets[i] >= offsets[j] + sizes[j] || offsets[j] >= offsets[i] + sizes[i],
@@ -244,7 +251,8 @@ void Layout::parse(bool readVocab) {
         auto type = r.num<uint32_t>();
         auto offset = r.num<uint64_t>();
         auto stride = rowBytes(type, d[0]);
-        check(uint64_t(d[1]) <= file.size / stride && uint64_t(d[2]) <= file.size / (stride * uint64_t(d[1])),
+        check(uint64_t(d[1]) <= file.size / stride &&
+                  uint64_t(d[2]) <= file.size / (stride * uint64_t(d[1])),
               "Qwen4 tensor size overflow");
         check(offset % align == 0 && offset < file.size, "Invalid Qwen4 tensor offset");
         auto [it, ok] = table.emplace(key, Tensor{nullptr, type, d[0], d[1], d[2], stride});
@@ -274,8 +282,8 @@ void Layout::parse(bool readVocab) {
         auto it = table.find(key);
         check(it != table.end(), "Qwen4 model missing " + key);
         auto t = it->second;
-        bool flat = grouped && norm && cols == dim * hc && rows == 1 && planes == 1 && t.cols == dim &&
-                    t.rows == hc && t.planes == 1 && t.type == F32;
+        bool flat = grouped && norm && cols == dim * hc && rows == 1 && planes == 1 &&
+                    t.cols == dim && t.rows == hc && t.planes == 1 && t.type == F32;
         check(flat || (t.cols == cols && t.rows == rows && t.planes == planes),
               "Qwen4 tensor shape mismatch: " + key);
         if (norm) {
@@ -295,7 +303,8 @@ void Layout::parse(bool readVocab) {
         return take(key + ".weight", cols, rows, planes, norm, grouped);
     };
     auto slice = [](Tensor t, int start, int rows) {
-        check(start >= 0 && rows > 0 && start <= t.rows - rows && t.planes == 1, "Invalid Qwen4 fused slice");
+        check(start >= 0 && rows > 0 && start <= t.rows - rows && t.planes == 1,
+              "Invalid Qwen4 fused slice");
         if (t.data)
             t.data += size_t(start) * t.stride;
         t.rows = rows;
@@ -366,7 +375,8 @@ void Layout::parse(bool readVocab) {
             }
             a.norm = weight(s + "ssm_norm", stateDim, 1, 1, true);
             a.out = weight(s + "ssm_out", inner(), dim);
-            stateBytes += uint64_t(inner()) * stateDim * 4 + uint64_t(channels()) * (convWidth - 1) * 4;
+            stateBytes +=
+                uint64_t(inner()) * stateDim * 4 + uint64_t(channels()) * (convWidth - 1) * 4;
         } else {
             l.kvIndex = kvLayers++;
             l.q = weight(s + "attn_q", dim, qDim() * 2);
@@ -379,7 +389,8 @@ void Layout::parse(bool readVocab) {
             b.index.k = weight(s + "indexer.k_proj", dim, idxDim);
             b.index.qNorm = weight(s + "indexer.q_norm", idxDim, 1, 1, true);
             b.index.kNorm = weight(s + "indexer.k_norm", idxDim, 1, 1, true);
-            check(pools[i] > 1 && pools[i] <= 256 && idxTop % pools[i] == 0, "Invalid Qwen4 QSA pool size");
+            check(pools[i] > 1 && pools[i] <= 256 && idxTop % pools[i] == 0,
+                  "Invalid Qwen4 QSA pool size");
             b.index.pool = int(pools[i]);
         }
         l.router = weight(s + "ffn_gate_inp", dim, experts);
@@ -400,7 +411,8 @@ void Layout::parse(bool readVocab) {
             pp.convNorm = weight(s + "ple_norm_conv", dim * hc, 1, 1, true, true);
             auto ci = table.find(s + "ple_conv1d.weight");
             check(ci != table.end(), "Qwen4 PLE convolution is missing");
-            if (ci->second.cols == pleConv && ci->second.rows == 1 && ci->second.planes == dim * hc) {
+            if (ci->second.cols == pleConv && ci->second.rows == 1 &&
+                ci->second.planes == dim * hc) {
                 ci->second.rows = dim * hc;
                 ci->second.planes = 1;
             }
@@ -418,7 +430,19 @@ void Layout::parse(bool readVocab) {
         check(auxiliary, "Unsupported Qwen4 tensor: " + key);
     }
 }
-std::array<int64_t, 21> Layout::fields() const {
+int Layout::poolSize() const {
+    for (const auto &b : blocks)
+        if (b.core.kvIndex >= 0)
+            return b.index.pool;
+    throw std::runtime_error("Qwen4 requires a full attention layer");
+}
+uint64_t Layout::workspaceBytes() const {
+    const uint64_t selected = uint64_t(idxTop) + poolSize();
+    const uint64_t vectors = selected * (4ull * kvDim() + 4ull * heads + 4);
+    const uint64_t indexTile = 256ull * idxDim * 6 + uint64_t(kvLayers) * idxDim * 4;
+    return std::max<uint64_t>(16ull << 20, vectors + indexTile + (1ull << 20));
+}
+std::array<int64_t, 25> Layout::fields() const {
     return {int64_t(file.size),
             int64_t(always),
             context,
@@ -439,6 +463,10 @@ std::array<int64_t, 21> Layout::fields() const {
             0,
             int64_t(stateBytes),
             kvLayers,
-            0};
+            0,
+            int64_t(kvPerToken()),
+            int64_t(indexPerPool()),
+            poolSize(),
+            int64_t(workspaceBytes())};
 }
 } // namespace stella::q4

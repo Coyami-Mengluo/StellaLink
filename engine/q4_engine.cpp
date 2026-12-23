@@ -6,22 +6,19 @@
 #include <numeric>
 namespace stella::q4 {
 namespace {
-float sigmoid(float x) {
-    return 1.f / (1.f + std::exp(-x));
-}
-float softplus(float x) {
-    return std::max(0.f, x) + std::log1p(std::exp(-std::abs(x)));
-}
+float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
+float softplus(float x) { return std::max(0.f, x) + std::log1p(std::exp(-std::abs(x))); }
 struct Recurrent {
     Floats matrix, history;
 };
 struct Attention {
-    std::vector<Half> keys, values;
-    Floats pending, pools;
+    Floats pending;
 };
 std::vector<ExpertSource> sources(const Layout &w) {
     std::vector<ExpertSource> out;
-    auto m = [&](Tensor t) { return ExpertSource::Matrix{&w.file, t, uint64_t(t.data - w.file.base)}; };
+    auto m = [&](Tensor t) {
+        return ExpertSource::Matrix{&w.file, t, uint64_t(t.data - w.file.base)};
+    };
     for (auto &b : w.blocks)
         out.push_back({m(b.core.gate), m(b.core.up), m(b.core.down)});
     return out;
@@ -36,6 +33,9 @@ struct TextEngine::Impl {
     std::atomic_bool &cancel;
     std::vector<Recurrent> rec;
     std::vector<Attention> attn;
+    std::unique_ptr<QsaStore> kv;
+    std::vector<Half> newK, newV, newPool, keyTile, valueTile, indexTile;
+    Floats poolValues, indexValues;
     Floats pleHistory, pleKernel, logits;
     std::vector<int> prefix;
     Trace trace;
@@ -43,13 +43,25 @@ struct TextEngine::Impl {
         : opt(o), w(fd), math(o.threads, o.reference, o.packBatches, o.batchKernel),
           cache(sources(w), o.cacheMiB), cancel(stop) {
         check(o.gpu == Offload::None, "Qwen4 native CPU path only; GPU is not yet validated");
-        check(o.context >= 64 && o.context <= w.context && o.batch >= 1 && o.batch <= 16 && o.cacheMiB >= 0 &&
-                  o.threads >= 1 && o.threads <= 256,
+        check(o.context >= 64 && o.context <= w.context && o.batch >= 1 && o.batch <= 16 &&
+                  o.cacheMiB >= 0 && o.threads >= 1 && o.threads <= 256,
               "Invalid Qwen4 settings");
-        uint64_t need = w.always + w.stateBytes + w.perToken() * o.context + (uint64_t(o.cacheMiB) << 20) +
-                        8 * w.maxExpert + (384ull << 20);
+        uint64_t need = w.always + w.stateBytes + w.dynamicBytes(o.context) + w.workspaceBytes() +
+                        (o.kvFd < 0 ? w.storageBytes(o.context) : 0) +
+                        (uint64_t(o.cacheMiB) << 20) + 8 * w.maxExpert + (384ull << 20);
         check(!o.memoryLimit || need <= o.memoryLimit,
               "Qwen4 native working memory exceeds budget; reduce context/cache");
+        kv = std::make_unique<QsaStore>(w.kvLayers, o.context, w.kvDim(), w.idxDim, w.poolSize(),
+                                        o.kvFd, [this] { checkStop(); });
+        const size_t selected = std::min<uint64_t>(o.context, uint64_t(w.idxTop) + w.poolSize());
+        keyTile.reserve(selected * w.kvDim());
+        valueTile.reserve(selected * w.kvDim());
+        indexTile.reserve(size_t(256) * w.idxDim);
+        newK.resize(w.kvDim());
+        newV.resize(w.kvDim());
+        newPool.resize(w.idxDim);
+        poolValues.resize(w.idxDim);
+        indexValues.resize(size_t(256) * w.idxDim);
         rec.resize(w.layers);
         attn.resize(w.layers);
         for (int i = 0; i < w.layers; i++) {
@@ -58,10 +70,7 @@ struct TextEngine::Impl {
                 rec[i].history.resize(size_t(w.channels()) * (w.convWidth - 1));
             } else {
                 auto &a = attn[i];
-                a.keys.resize(size_t(o.context) * w.kvDim());
-                a.values.resize(a.keys.size());
                 a.pending.resize(w.idxDim);
-                a.pools.resize(size_t(o.context / w.blocks[i].index.pool + 1) * w.idxDim);
             }
         }
         if (w.pleLayer >= 0) {
@@ -150,8 +159,10 @@ struct TextEngine::Impl {
             context[0] = tokens[s];
             bool cut = false;
             for (int j = 1; j < w.pleNgram; j++) {
-                int t = s - j >= 0 ? tokens[s - j]
-                                   : (int(prefix.size()) + s - j >= 0 ? prefix[prefix.size() + s - j] : -1);
+                int t =
+                    s - j >= 0
+                        ? tokens[s - j]
+                        : (int(prefix.size()) + s - j >= 0 ? prefix[prefix.size() + s - j] : -1);
                 cut = cut || t < 0 || t == w.pleEos;
                 context[j] = cut ? w.pleEos : t;
             }
@@ -172,8 +183,8 @@ struct TextEngine::Impl {
         }
         dump("ple_embd", -1, emb);
         auto &p = w.blocks[layer].ple;
-        Floats k(size_t(n) * hd), q(k.size()), v(size_t(n) * w.dim), gated(k.size()), normal(k.size()),
-            conv(k.size());
+        Floats k(size_t(n) * hd), q(k.size()), v(size_t(n) * w.dim), gated(k.size()),
+            normal(k.size()), conv(k.size());
         math.linear(p.key, emb.data(), k.data(), n);
         math.linear(p.value, emb.data(), v.data(), n);
         normStreams(k.data(), p.keyNorm, k.data(), n);
@@ -279,8 +290,9 @@ struct TextEngine::Impl {
         auto &l = b.core;
         auto &cache = attn[layer];
         int pos = int(prefix.size()), kd = w.kvDim(), qd = w.qDim(), d = w.head, ip = b.index.pool;
-        Floats q(size_t(n) * qd * 2), k(size_t(n) * kd), v(k.size()), iq(size_t(n) * w.idxHeads * w.idxDim),
-            ik(size_t(n) * w.idxDim), out(size_t(n) * qd), projected(size_t(n) * w.dim);
+        Floats q(size_t(n) * qd * 2), k(size_t(n) * kd), v(k.size()),
+            iq(size_t(n) * w.idxHeads * w.idxDim), ik(size_t(n) * w.idxDim), out(size_t(n) * qd),
+            projected(size_t(n) * w.dim);
         math.linear(l.q, input.data(), q.data(), n);
         math.linear(l.k, input.data(), k.data(), n);
         math.linear(l.v, input.data(), v.data(), n);
@@ -301,13 +313,14 @@ struct TextEngine::Impl {
                 rope(x, d, t);
             }
             for (int j = 0; j < kd; j++) {
-                cache.keys[size_t(t) * kd + j] = asHalf(k[s * kd + j]);
-                cache.values[size_t(t) * kd + j] = asHalf(v[s * kd + j]);
+                newK[j] = asHalf(k[s * kd + j]);
+                newV[j] = asHalf(v[s * kd + j]);
             }
+            kv->putKv(l.kvIndex, t, newK.data(), newV.data());
             for (int j = 0; j < w.idxDim; j++)
                 cache.pending[j] += halfFloat(asHalf(ik[s * w.idxDim + j]));
             if (len % ip == 0) {
-                float *dest = cache.pools.data() + size_t(npool - 1) * w.idxDim;
+                float *dest = poolValues.data();
                 for (int j = 0; j < w.idxDim; j++) {
                     dest[j] = cache.pending[j] / ip;
                     cache.pending[j] = 0;
@@ -315,7 +328,8 @@ struct TextEngine::Impl {
                 rms(dest, b.index.kNorm.fp(), dest, w.idxDim, w.epsilon);
                 rope(dest, w.idxDim, len - ip);
                 for (int j = 0; j < w.idxDim; j++)
-                    dest[j] = halfFloat(asHalf(dest[j]));
+                    newPool[j] = asHalf(dest[j]);
+                kv->putPool(l.kvIndex, npool - 1, newPool.data());
             }
             auto query = iq.data() + size_t(s) * w.idxHeads * w.idxDim;
             for (int h = 0; h < w.idxHeads; h++) {
@@ -328,16 +342,26 @@ struct TextEngine::Impl {
             int keep = std::min(npool, w.idxTop / ip);
             if (keep < npool) {
                 Floats scores(npool);
-                for (int p = 0; p < npool; p++)
-                    for (int h = 0; h < w.idxHeads; h++)
-                        scores[p] += std::max(0.f, dot(query + h * w.idxDim,
-                                                       cache.pools.data() + size_t(p) * w.idxDim, w.idxDim)) /
-                                     std::sqrt(float(w.idxDim));
+                for (int first = 0; first < npool; first += 256) {
+                    checkStop();
+                    const int count = std::min(256, npool - first);
+                    auto data = kv->pools(l.kvIndex, first, count, indexTile);
+                    for (int j = 0; j < count * w.idxDim; j++)
+                        indexValues[j] = halfFloat(data[j]);
+                    for (int p = 0; p < count; p++)
+                        for (int h = 0; h < w.idxHeads; h++)
+                            scores[first + p] +=
+                                std::max(0.f,
+                                         dot(query + h * w.idxDim,
+                                             indexValues.data() + size_t(p) * w.idxDim, w.idxDim)) /
+                                std::sqrt(float(w.idxDim));
+                }
                 if (trace && layer == 3)
                     dump("indexer_scores", layer, scores);
-                std::partial_sort(picks.begin(), picks.begin() + keep, picks.end(), [&](int a, int b) {
-                    return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
-                });
+                std::partial_sort(picks.begin(), picks.begin() + keep, picks.end(),
+                                  [&](int a, int b) {
+                                      return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+                                  });
                 picks.resize(keep);
                 std::sort(picks.begin(), picks.end());
             }
@@ -352,13 +376,15 @@ struct TextEngine::Impl {
                 Floats selected(rows.begin(), rows.end());
                 dump("indexer_selected", layer, selected);
             }
+            const Half *selectedK = kv->selected(l.kvIndex, false, rows, keyTile);
+            const Half *selectedV = kv->selected(l.kvIndex, true, rows, valueTile);
             math.pool.parallel(w.heads, [&](int lo, int hi) {
                 for (int h = lo; h < hi; h++) {
                     auto query = q.data() + s * qd * 2 + h * d * 2;
                     int kh = h / (w.heads / w.kvHeads);
                     Floats scores(rows.size());
                     for (size_t r = 0; r < rows.size(); r++) {
-                        auto key = cache.keys.data() + size_t(rows[r]) * kd + kh * d;
+                        auto key = selectedK + r * kd + kh * d;
                         float value = 0;
                         for (int j = 0; j < d; j++)
                             value += query[j] * halfFloat(key[j]);
@@ -367,7 +393,7 @@ struct TextEngine::Impl {
                     softmax(scores.data(), int(scores.size()));
                     auto y = out.data() + s * qd + h * d;
                     for (size_t r = 0; r < rows.size(); r++) {
-                        auto value = cache.values.data() + size_t(rows[r]) * kd + kh * d;
+                        auto value = selectedV + r * kd + kh * d;
                         for (int j = 0; j < d; j++)
                             y[j] += scores[r] * halfFloat(value[j]);
                     }
@@ -380,7 +406,13 @@ struct TextEngine::Impl {
         dump("indexer_q", layer, iq);
         if (trace && layer == 3) {
             int count = (pos + n) / ip;
-            Floats pooled(cache.pools.begin(), cache.pools.begin() + size_t(count) * w.idxDim);
+            Floats pooled(size_t(count) * w.idxDim);
+            for (int first = 0; first < count; first += 256) {
+                int n = std::min(256, count - first);
+                auto data = kv->pools(l.kvIndex, first, n, indexTile);
+                for (int j = 0; j < n * w.idxDim; j++)
+                    pooled[size_t(first) * w.idxDim + j] = halfFloat(data[j]);
+            }
             dump("indexer_pool_keys", layer, pooled);
         }
         dump("attn_gated", layer, out);
@@ -388,7 +420,8 @@ struct TextEngine::Impl {
         dump("attn_out", layer, projected);
         return projected;
     }
-    Floats ffn(const Tensor &gate, const Tensor &up, const Tensor &down, const float *input, int n) {
+    Floats ffn(const Tensor &gate, const Tensor &up, const Tensor &down, const float *input,
+               int n) {
         Floats g(size_t(n) * gate.rows), u(g.size()), out(size_t(n) * w.dim);
         math.linear(gate, input, g.data(), n);
         math.linear(up, input, u.data(), n);
@@ -412,8 +445,9 @@ struct TextEngine::Impl {
             for (int j = 0; j < w.experts; j++)
                 check(std::isfinite(row[j]), "Invalid Qwen4 routing logits");
             std::iota(ids.begin(), ids.end(), 0);
-            std::partial_sort(ids.begin(), ids.begin() + w.used, ids.end(),
-                              [&](int a, int b) { return row[a] == row[b] ? a < b : row[a] > row[b]; });
+            std::partial_sort(ids.begin(), ids.begin() + w.used, ids.end(), [&](int a, int b) {
+                return row[a] == row[b] ? a < b : row[a] > row[b];
+            });
             Floats selected(w.used);
             for (int j = 0; j < w.used; j++)
                 selected[j] = row[ids[j]];
@@ -486,8 +520,10 @@ struct TextEngine::Impl {
             dump("result_output", -1, logits);
         }
         prefix.insert(prefix.end(), tokens.begin(), tokens.end());
+        usage.kvStorageBytes = kv->stats().allocated;
     }
     void clear() {
+        kv->reset();
         prefix.clear();
         for (auto &r : rec) {
             std::fill(r.matrix.begin(), r.matrix.end(), 0);
@@ -503,11 +539,10 @@ TextEngine::~TextEngine() = default;
 std::vector<int> TextEngine::encode(Bytes text, std::span<const int> cuts) const {
     return impl->tok().encode(text, cuts);
 }
-void TextEngine::clear() {
-    impl->clear();
-}
+void TextEngine::clear() { impl->clear(); }
 std::string TextEngine::backend() const {
-    return "Stella Qwen4 CPU / " + impl->math.backend() + " / native HC+QSA+PLE (no MTP)";
+    return "Stella Qwen4 CPU / " + impl->math.backend() + " / native HC+QSA+PLE (no MTP) / " +
+           (impl->kv->stats().disk ? "KV storage + QSA pools" : "KV RAM + QSA pools");
 }
 Usage TextEngine::generate(const std::vector<int> &prompt, int limit, float temp, uint32_t seed,
                            const Stream &emit, float topP) {
@@ -515,13 +550,28 @@ Usage TextEngine::generate(const std::vector<int> &prompt, int limit, float temp
     // Recompute each request until explicit, fully validated snapshots exist.
     impl->clear();
     Usage usage;
-    return generateText(
-        impl->opt, impl->tok(), impl->prefix, impl->logits, cancel, prompt, limit, temp, seed, emit,
-        [&](std::span<const int> ids, bool final, Usage &u) { impl->forward(ids, final, u); }, usage, topP);
+    try {
+        auto result = generateText(
+            impl->opt, impl->tok(), impl->prefix, impl->logits, cancel, prompt, limit, temp, seed,
+            emit,
+            [&](std::span<const int> ids, bool final, Usage &u) { impl->forward(ids, final, u); },
+            usage, topP);
+        if (result.cancelled)
+            impl->clear();
+        result.kvStorageBytes = impl->kv->stats().allocated;
+        return result;
+    } catch (...) {
+        // A partially written row cannot be resumed. Preserve the inference
+        // error while attempting to reclaim anonymous backing immediately.
+        try {
+            impl->clear();
+        } catch (...) {
+        }
+        throw;
+    }
 }
-void TextEngine::setTrace(Trace cb) {
-    impl->trace = std::move(cb);
-}
+StorageStats TextEngine::storageStats() const { return impl->kv->stats(); }
+void TextEngine::setTrace(Trace cb) { impl->trace = std::move(cb); }
 const Floats &TextEngine::evaluate(std::span<const int> tokens, bool final) {
     Usage u;
     impl->forward(tokens, final, u);
