@@ -1,0 +1,35 @@
+StellaLink
+Copyright 2026 StellaLink contributors
+
+StellaLink application, loader, scheduler, model execution, Android tools and
+shaders are distributed under the Apache License, Version 2.0. See LICENSE.
+
+Quantization codebooks in engine/third_party/iq_tables.h and iq_more.h are adapted from
+GGML / llama.cpp. Copyright (c) 2023-2026 The ggml authors. Distributed under
+the MIT License. See engine/third_party/LICENSE.ggml.
+https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h
+
+engine/third_party/vk_graph_compat.h uses selected Vulkan-Headers 1.4.372
+declarations. Copyright 2015-2026 The Khronos Group Inc. The declarations
+are distributed here under the Apache-2.0 option of their dual license.
+https://github.com/KhronosGroup/Vulkan-Headers
+
+The DeepSeek text implementation follows the published model specification
+and reference inference equations. The original DeepSeek reference code is
+licensed under MIT. See engine/third_party/LICENSE.deepseek.
+https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+
+The Gradle wrapper is distributed by the Gradle project under Apache-2.0.
+AndroidX, Jetpack Compose, Kotlin and kotlinx.coroutines are separate
+dependencies provided under Apache-2.0. Android NDK runtime notices are
+provided with the NDK.
+
+The LAN service uses OkHttp TLS, OkHttp and Okio from Square, Inc. and
+contributors under the Apache License, Version 2.0. The certificate is
+generated independently on each phone when the owner starts HTTPS.
+https://github.com/square/okhttp
+https://github.com/square/okio
+
+Model names identify compatibility. No checkpoint, model output, device
+identifier or signing key is part of the source distribution. Model files and
+associated data are subject to their respective upstream license terms.

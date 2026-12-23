@@ -1,0 +1,211 @@
+package io.stellalink.app
+
+import android.os.SystemClock
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.EOFException
+import java.io.IOException
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+
+internal class ApiCall(val host:LanHost,val request:ApiChat) {
+    val chunks=ArrayBlockingQueue<String>(256)
+    @Volatile var cancelled=false
+    @Volatile var started=false
+    @Volatile var done=false
+    @Volatile var match=false
+    @Volatile var result:Metrics?=null
+    @Volatile var failure:ApiFault?=null
+    fun offer(part:String) {
+        if(cancelled || !chunks.offer(part)) {
+            cancelled=true
+            throw ApiFault(503,"client_too_slow","客户端读取过慢或已断开。")
+        }
+    }
+}
+
+// One request per connection. No general file serving, proxies, pipelining,
+// form inputs or browser-origin access. Both routes require the same bearer key.
+internal class LanHttp(private val server:LanHost,private val socket:Socket) {
+    private val input by lazy { BufferedInputStream(socket.getInputStream(),8192) }
+    private var sentHeaders=false
+    private var eventStream=false
+    private var left=16384
+    private fun line():String {
+        val line=StringBuilder()
+        while(left-->0) {
+            val c=input.read()
+            if(c<0) throw EOFException()
+            if(c==13 && input.read()==10) {left--;return line.toString()}
+            if(c !in 32..126) invalid("HTTP 头格式错误。")
+            line.append(c.toChar())
+        }
+        throw ApiFault(431,"headers_too_large","HTTP 头过长。")
+    }
+    private fun request():ApiChat? {
+        val request=line().split(' ')
+        if(request.size!=3 || request[2] !in listOf("HTTP/1.0","HTTP/1.1")) invalid("请使用 HTTP/1.1。")
+        val headers=HashMap<String,String>()
+        while(true) {
+            val line=line()
+            if(line.isEmpty()) break
+            val colon=line.indexOf(':')
+            if(colon<=0 || headers.size>=80) invalid("HTTP 头无效。")
+            val key=line.substring(0,colon).lowercase(Locale.ROOT)
+            if(key.any{it !in 'a'..'z' && it !in '0'..'9' && it!='-' && it!='_'} ||
+                headers.put(key,line.substring(colon+1).trim())!=null) invalid("HTTP 头重复或无效。")
+        }
+        if(headers["host"]!=server.authority || "origin" in headers ||
+            "forwarded" in headers || headers.keys.any{it.startsWith("x-forwarded-")})
+            throw ApiFault(403,"forbidden","请通过手机显示的地址直接连接。")
+        val auth=headers["authorization"].orEmpty()
+        if(!auth.startsWith("Bearer ",true) || !server.authenticate(auth.substring(7)))
+            throw ApiFault(401,"invalid_api_key","请检查手机本次启动的 API 密钥。")
+        if("transfer-encoding" in headers || "content-encoding" in headers)
+            invalid("请发送带 Content-Length 的未压缩请求。")
+        val path=request[1].removeSuffix("/")
+        val method=when(path) {
+            "/v1/models" -> "GET"
+            "/v1/chat/completions" -> "POST"
+            else -> throw ApiFault(404,"not_found","接口不存在。")
+        }
+        if(method!=request[0]) throw ApiFault(405,"method_not_allowed","请求方法错误。")
+        val length=headers["content-length"] ?: "0"
+        val size=length.toLongOrNull()
+        if(length.any{it !in '0'..'9'} || size==null || size<0) invalid("Content-Length 无效。")
+        if(method=="GET") {
+            if(size!=0L) invalid("模型列表不接受请求体。")
+            return null
+        }
+        if(size==0L) throw ApiFault(411,"length_required","请指定请求长度。")
+        if(size>8*MiB) throw ApiFault(413,"request_too_large","请求体超过 8 MiB。")
+        if(headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)!="application/json")
+            throw ApiFault(415,"unsupported_media_type","Content-Type 应为 application/json。")
+        headers["expect"]?.let {
+            if(!it.equals("100-continue",true)) invalid("不支持该 Expect 请求。")
+            write("HTTP/1.1 100 Continue\r\n\r\n")
+        }
+        val body=ByteArray(size.toInt())
+        var offset=0
+        while(offset<body.size) {
+            val n=input.read(body,offset,body.size-offset)
+            if(n<0) throw EOFException()
+            offset+=n
+        }
+        return ApiChat.parse(body,server.model)
+    }
+
+    private fun write(bytes:ByteArray) {
+        val timeout=server.deadline(socket,15)
+        try {
+            socket.getOutputStream().apply {write(bytes);flush()}
+        } finally { timeout.cancel(false) }
+    }
+    private fun write(text:String)=write(text.toByteArray())
+    private fun headers(code:Int,type:String,length:Int?=null) {
+        val name=when(code) {
+            200->"OK";400->"Bad Request";401->"Unauthorized";403->"Forbidden";404->"Not Found"
+            405->"Method Not Allowed";408->"Request Timeout";411->"Length Required";413->"Payload Too Large"
+            415->"Unsupported Media Type";429->"Too Many Requests";431->"Request Header Fields Too Large"
+            503->"Service Unavailable";else->"Internal Server Error"
+        }
+        sentHeaders=true
+        write(buildString {
+            append("HTTP/1.1 ").append(code).append(" ").append(name).append("\r\n")
+            append("Content-Type: ").append(type).append("; charset=utf-8\r\n")
+            append("Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+            if(code==401) append("WWW-Authenticate: Bearer realm=\"StellaLink\"\r\n")
+            if(code==429) append("Retry-After: 2\r\n")
+            if(length!=null) append("Content-Length: ").append(length).append("\r\n")
+            append("\r\n")
+        })
+    }
+    private fun json(body:JSONObject,status:Int=200) {
+        val bytes=body.toString().toByteArray()
+        headers(status,"application/json",bytes.size)
+        write(bytes)
+    }
+    private fun event(data:Any) = write("data: "+data+"\n\n")
+    private fun problem(fault:ApiFault) {
+        if(!sentHeaders) json(fault.json(),fault.status)
+        else if(eventStream) {event(fault.json());event("[DONE]")}
+    }
+
+    fun serve() {
+        val deadline=server.deadline(socket,24)
+        try {
+            socket.soTimeout=10000
+            socket.tcpNoDelay=true
+            if(socket is SSLSocket) socket.startHandshake()
+            val req=request()
+            deadline.cancel(false)
+            if(server.closed) return
+            if(req==null) {
+                json(modelList(server.model,server.created))
+                return
+            }
+            stream(ApiCall(server,req))
+        } catch(e:ApiFault) {problem(e)}
+        catch(_:SocketTimeoutException) {problem(ApiFault(408,"timeout","请求超时。"))}
+        catch(_:IOException) { /* peer disconnected or TLS negotiation failed */ }
+        catch(_:Exception) {problem(ApiFault(500,"server_error","无法完成请求。"))}
+        finally { deadline.cancel(false) }
+    }
+
+    private fun stream(job:ApiCall) {
+        server.acceptJob(job)
+        val request=job.request
+        val answer=ApiAnswer(server.model)
+        val text=StringBuilder()
+        var last=SystemClock.elapsedRealtime()
+        fun openEvents() {
+            if(eventStream) return
+            headers(200,"text/event-stream")
+            eventStream=true
+            event(answer.message("",first=true,report=request.usage))
+        }
+        try {
+            // Catch disconnects during a long prefill, also for non-streaming clients.
+            socket.soTimeout=0
+            server.watchDisconnect(job,input)
+            while(true) {
+                if(job.cancelled || server.closed) return
+                job.failure?.let {throw it}
+                if(job.started && request.streaming) openEvents()
+                val next=job.chunks.poll(160,TimeUnit.MILLISECONDS)
+                if(next!=null) {
+                    if(request.streaming) {
+                        openEvents()
+                        event(answer.message(next,report=request.usage))
+                    } else {
+                        if(text.length+next.length>16*MiB)
+                            throw ApiFault(413,"output_too_large","单次回复过大，请使用流式请求。")
+                        text.append(next)
+                    }
+                    last=SystemClock.elapsedRealtime()
+                } else if(eventStream && SystemClock.elapsedRealtime()-last>=8000) {
+                    write(": keep-alive\n\n")
+                    last=SystemClock.elapsedRealtime()
+                }
+                if(job.done && job.chunks.isEmpty()) break
+            }
+            job.failure?.let { throw it }
+            val stats=job.result ?: unavailable()
+            val reason=if(stats.eos || stats.stopped || job.match) "stop" else "length"
+            if(request.streaming) {
+                openEvents()
+                event(answer.message(finish=reason,report=request.usage))
+                if(request.usage) event(answer.message(stats=stats))
+                event("[DONE]")
+            } else json(answer.message(text.toString(),finish=reason,stats=stats,stream=false))
+            server.completed(socket.inetAddress!=socket.localAddress)
+        } finally {
+            if(!job.done) server.cancelJob(job)
+            server.finish(job)
+        }
+    }
+}

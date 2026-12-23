@@ -1,0 +1,358 @@
+package io.stellalink.app
+
+import android.app.Application
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
+import androidx.lifecycle.Lifecycle
+import androidx.test.core.app.ActivityScenario
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManagerFactory
+import kotlin.random.Random
+
+@RunWith(AndroidJUnit4::class)
+class LanPhoneTest {
+    private val runner=InstrumentationRegistry.getInstrumentation()
+    private val app=runner.targetContext.applicationContext as Application
+    private val small="Qwen3-0.6B-Q8_0.gguf"
+    private val question="中国的首都是哪里？"
+    private fun waitFor(ms:Long=45000,check:()->Boolean) {
+        val end=SystemClock.elapsedRealtime()+ms
+        while(!check()) {
+            assertTrue("Timed out waiting for LAN test",SystemClock.elapsedRealtime()<end)
+            SystemClock.sleep(30)
+        }
+    }
+    private fun host(tls:Boolean=true,deep:Boolean=false,filename:String=small,body:(Studio,Client)->Unit) {
+        val file=Library(app).models().firstOrNull{if(deep) it.deep else it.file==filename}
+        assumeTrue("Import required GGUF",file!=null)
+        val owner=object:ViewModelStoreOwner {override val viewModelStore=ViewModelStore()}
+        lateinit var studio:Studio
+        runner.runOnMainSync {
+            studio=ViewModelProvider(owner,ViewModelProvider.AndroidViewModelFactory.getInstance(app))[Studio::class.java]
+            studio.draft("private handset draft")
+            studio.load(requireNotNull(file))
+        }
+        try {
+            waitFor { !studio.state.value.busy }
+            assertTrue(studio.state.value.notice,studio.state.value.loaded==file)
+            val history=studio.state.value.history
+            val chat=studio.state.value.chat
+            val port=Random.nextInt(22000,49000)
+            runner.runOnMainSync { studio.startLan(port,tls) }
+            waitFor { !studio.lan.state.value.starting }
+            val status=studio.lan.state.value
+            assertTrue(status.error ?: "Listener did not start",status.running)
+            val client=Client(studio)
+            body(studio,client)
+            waitFor{!studio.state.value.busy}
+            assertEquals("private handset draft",studio.state.value.draft)
+            assertEquals(history,studio.state.value.history)
+            assertEquals(chat,studio.state.value.chat)
+            assertNull(studio.state.value.metrics)
+            Log.i("StellaLinkTest","API tls="+tls+" deep="+deep+" remote="+studio.lan.state.value.external+
+                " completed="+studio.lan.state.value.completed+" historyPreserved=true")
+            studio.stopLan()
+            waitFor{!studio.lan.state.value.enabled}
+            assertNull(studio.lan.key())
+            assertNull(studio.lan.pem())
+            val reachable=runCatching {client.open().use {true}}.getOrDefault(false)
+            assertFalse("Listener remained open after stop",reachable)
+        } finally {
+            runner.runOnMainSync {studio.stopLan();owner.viewModelStore.clear()}
+        }
+    }
+
+    private class Client(studio:Studio) {
+        val endpoint=URI(studio.lan.state.value.url)
+        val model=studio.lan.state.value.model
+        val token=requireNotNull(studio.lan.key())
+        private val pem=studio.lan.pem()
+        fun open():Socket {
+            val socket=if(pem==null) Socket() else {
+                val cert=CertificateFactory.getInstance("X.509").generateCertificate(pem.byteInputStream())
+                val store=KeyStore.getInstance(KeyStore.getDefaultType())
+                store.load(null,null)
+                store.setCertificateEntry("lan",cert)
+                val tm=TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                tm.init(store)
+                val ssl=SSLContext.getInstance("TLS")
+                ssl.init(null,tm.trustManagers,null)
+                (ssl.socketFactory.createSocket() as SSLSocket).apply {
+                    sslParameters=sslParameters.apply{endpointIdentificationAlgorithm="HTTPS"}
+                }
+            }
+            try {
+                socket.soTimeout=120000
+                socket.connect(InetSocketAddress(endpoint.host,endpoint.port),3000)
+                if(socket is SSLSocket) socket.startHandshake()
+                return socket
+            } catch(e:Exception) {
+                socket.close()
+                throw e
+            }
+        }
+        fun chat(prompt:String,stream:Boolean=false):JSONObject {
+            val body=JSONObject().put("model",model).put("max_tokens",20).put("temperature",0)
+                .put("stream",stream).put("messages",JSONArray().put(JSONObject().put("role","user").put("content",prompt)))
+            if(stream) body.put("stream_options",JSONObject().put("include_usage",true))
+            return body
+        }
+        fun begin(body:String?=null,key:String?=token,extra:String="",path:String?=null,declared:Int?=null):Socket {
+            val socket=open()
+            val target=path ?: if(body==null) "/v1/models" else "/v1/chat/completions"
+            val bytes=body?.toByteArray() ?: ByteArray(0)
+            val header=buildString {
+                append(if(body==null)"GET " else "POST ").append(target).append(" HTTP/1.1\r\n")
+                append("Host: ").append(endpoint.authority).append("\r\n")
+                if(key!=null) append("Authorization: Bearer ").append(key).append("\r\n")
+                if(body!=null) append("Content-Type: application/json\r\nContent-Length: ").append(declared ?: bytes.size).append("\r\n")
+                append(extra).append("Connection: close\r\n\r\n")
+            }
+            socket.getOutputStream().apply{write(header.toByteArray());write(bytes);flush()}
+            return socket
+        }
+        fun request(code:Int,body:String?=null,key:String?=token,extra:String="",path:String?=null):String {
+            val raw=begin(body,key,extra,path).use {it.getInputStream().readBytes().decodeToString()}
+            assertTrue("Expected HTTP "+code+", received "+raw.take(125),raw.startsWith("HTTP/1.1 "+code+" "))
+            return raw.substringAfter("\r\n\r\n")
+        }
+    }
+
+    @Test fun requestAndUtf8Boundaries() {
+        val value="  <think>隐藏🌌</think>北京✨你好。停止！其余文本"
+        val bytes=value.toByteArray()
+        for(n in 1..bytes.size) {
+            val visible=StringBuilder()
+            val filter=AnswerFilter(listOf("停止！","你好啊")){visible.append(it)}
+            for(at in bytes.indices step n) filter.push(bytes.copyOfRange(at,minOf(bytes.size,at+n)))
+            filter.push(ByteArray(0),true)
+            assertTrue(filter.stopped)
+            assertEquals("北京✨你好。",visible.toString())
+        }
+        val query="""{"model":"Q","messages":[{"role":"system","content":"简洁"},{"role":"user","content":[{"type":"text","text":"上海"}]},{"role":"assistant","content":"你好"},{"role":"user","content":"北京"}],"max_completion_tokens":20,"top_p":0.4,"seed":7}"""
+        val call=ApiChat.parse(query.toByteArray(),"Q")
+        assertEquals(3,call.turns.size)
+        assertEquals("简洁",call.system)
+        assertEquals("上海",call.turns.first().text)
+        assertEquals(20,call.requestedLimit)
+        assertEquals(7,call.seed)
+        val ordinary=ChatTemplate.encode(call.turns,false)
+        for(deep in listOf(false,true)) {
+            val prompt=ChatTemplate.encode(call.turns,false,deep,call.system)
+            assertTrue(prompt.bytes.decodeToString().contains("简洁"))
+            assertTrue(prompt.bytes.size>ordinary.bytes.size || deep)
+        }
+        val cases=listOf(query+"{}",query.replace("20","-1"),query.replace("0.4","2.5"),
+            query.replace("\"model\"","\"model\":\"Q\",\"model\""),query.replace("\"user\"","\"tool\""),
+            query.replace("\"text\":\"上海\"","\"text\":true"),query.replace("\"Q\"","\"different\""))
+        for(bad in cases) {
+            assertTrue(runCatching{ApiChat.parse(bad.toByteArray(),"Q")}.exceptionOrNull() is ApiFault)
+        }
+    }
+
+    @Test fun httpsModelsAndChat()=host {studio,c->
+        assertEquals("https",c.endpoint.scheme)
+        assertEquals(64,studio.lan.state.value.fingerprint.length)
+        val missing=c.request(401,key=null)
+        assertFalse(missing.contains(c.model) || missing.contains(c.token))
+        c.request(401,key="incorrect")
+        c.request(403,extra="Origin: https://example.org\r\n")
+        c.request(400,extra="Transfer-Encoding: chunked\r\n")
+        c.begin("",declared=9000000).use {assertTrue(it.getInputStream().bufferedReader().readLine().startsWith("HTTP/1.1 413 "))}
+        val list=JSONObject(c.request(200))
+        assertEquals("list",list.getString("object"))
+        assertEquals(1,list.getJSONArray("data").length())
+        assertEquals(c.model,list.getJSONArray("data").getJSONObject(0).getString("id"))
+        c.request(404,path="/v1/files")
+        c.request(404,c.chat(question).put("model","unknown").toString())
+        c.request(400,"{bad}")
+        c.request(400,c.chat(question).toString(),extra="Content-Length: 42\r\n")
+        c.request(400,c.chat(question).put("n",2).toString())
+        val reply=JSONObject(c.request(200,c.chat(question).toString()))
+        val choice=reply.getJSONArray("choices").getJSONObject(0)
+        assertEquals("assistant",choice.getJSONObject("message").getString("role"))
+        val text=choice.getJSONObject("message").getString("content")
+        assertTrue(text,text.contains("北京"))
+        assertEquals("stop",choice.getString("finish_reason"))
+        val u=reply.getJSONObject("usage")
+        assertTrue(u.getInt("completion_tokens")>0)
+        assertEquals(u.getInt("total_tokens"),u.getInt("completion_tokens")+u.getInt("prompt_tokens"))
+        val stopped=JSONObject(c.request(200,c.chat(question).put("stop","北京").toString()))
+        val output=stopped.getJSONArray("choices").getJSONObject(0)
+        assertFalse(output.getJSONObject("message").getString("content").contains("北京"))
+        assertEquals("stop",output.getString("finish_reason"))
+        assertEquals(2,studio.lan.state.value.completed)
+        assertFalse(studio.lan.state.value.external)
+    }
+
+    private fun verifyStream(c:Client,body:JSONObject,expectedReason:String="stop") {
+        val reply=c.request(200,body.toString())
+        val data=reply.lineSequence().filter{it.startsWith("data: ")}.map{it.substring(6)}.toList()
+        assertEquals("[DONE]",data.last())
+        val items=data.dropLast(1).map {JSONObject(it)}
+        assertTrue(items.all {it.getString("object")=="chat.completion.chunk" &&
+            it.getString("model")==c.model && it.getString("id")==items.first().getString("id")})
+        assertTrue(items.last().getJSONObject("usage").getInt("prompt_tokens")>0)
+        assertEquals(0,items.last().getJSONArray("choices").length())
+        val parts=items.dropLast(1).map {it.getJSONArray("choices").getJSONObject(0)}
+        assertEquals("assistant",parts.first().getJSONObject("delta").getString("role"))
+        val answer=parts.joinToString("") {it.getJSONObject("delta").optString("content")}
+        assertTrue(answer,answer.contains("北京"))
+        assertFalse(answer.contains('\uFFFD') || answer.contains("<think>"))
+        val reason=parts.last().getString("finish_reason")
+        val n=items.last().getJSONObject("usage").getInt("completion_tokens")
+        assertEquals(expectedReason,reason)
+        assertTrue(n>0)
+        if(reason=="length") assertEquals(body.getInt("max_tokens"),n)
+        if(body.opt("stop")=="。") assertFalse(answer.contains("。"))
+        Log.i("StellaLinkTest","API SSE "+c.model+" chunks="+items.size+" reason="+reason+
+            " tokens="+n+" answer="+answer.take(70))
+    }
+    @Test fun httpStreamingAndModelRelease()=host(false) {studio,c->
+        assertEquals("http",c.endpoint.scheme)
+        assertNull(studio.lan.pem())
+        val req=c.chat(question,true).put("top_p",0.8).put("seed",31)
+        verifyStream(c,req)
+        val turn=c.chat(question).put("max_tokens",1)
+        val sample=JSONObject(c.request(200,turn.toString()))
+        assertEquals("length",sample.getJSONArray("choices").getJSONObject(0).getString("finish_reason"))
+        assertEquals(1,sample.getJSONObject("usage").getInt("completion_tokens"))
+        assertEquals(2,studio.lan.state.value.completed)
+        runner.runOnMainSync {studio.unload()}
+        waitFor{!studio.state.value.busy && !studio.lan.state.value.enabled}
+        assertNull(studio.state.value.loaded)
+    }
+
+    @Test fun cancelAndRotate()=host {studio,c->
+        val large=c.chat("星空。".repeat(1600)+"\n"+question,true).toString()
+        c.begin(large).use {first->
+            val reader=first.getInputStream().bufferedReader()
+            assertTrue(reader.readLine().contains("200 OK"))
+            waitFor{studio.state.value.stage==Stage.LAN}
+            c.request(429,c.chat(question).toString())
+            c.request(200)
+        }
+        waitFor(12000){!studio.state.value.busy}
+        assertEquals(0,studio.lan.state.value.completed)
+        val again=c.chat(question,true).apply {
+            val turns=JSONArray()
+            turns.put(JSONObject().put("role","system").put("content","请用中文回答。"))
+            turns.put(JSONObject().put("role","user").put("content","你好"))
+            turns.put(JSONObject().put("role","assistant").put("content","你好！"))
+            turns.put(JSONObject().put("role","user").put("content",question))
+            put("messages",turns)
+        }
+        verifyStream(c,again)
+        val oldKey=c.token
+        val oldFingerprint=studio.lan.state.value.fingerprint
+        studio.stopLan()
+        waitFor{!studio.lan.state.value.enabled}
+        runner.runOnMainSync {studio.startLan(c.endpoint.port,true)}
+        waitFor{!studio.lan.state.value.starting}
+        assertTrue(studio.lan.state.value.error,studio.lan.state.value.running)
+        val next=Client(studio)
+        assertTrue(next.token!=oldKey)
+        assertNotEquals(oldFingerprint,studio.lan.state.value.fingerprint)
+        next.request(401,key=oldKey)
+        next.request(200)
+        next.begin(large).use {
+            waitFor{studio.state.value.stage==Stage.LAN}
+            studio.stopLan()
+            waitFor(12000){!studio.state.value.busy}
+        }
+        assertFalse(studio.lan.state.value.enabled)
+    }
+
+    @Test fun qwenFourTextStream()=host(filename="Qwen3-4B-Q4_K_M.gguf") {_,c->
+        // This model follows the city name with a description of the city.
+        verifyStream(c,c.chat(question,true).put("max_tokens",12),"length")
+        verifyStream(c,c.chat(question,true).put("max_tokens",64).put("stop","。"))
+    }
+
+    @Test fun qwenThirtyTextStream()=host(filename="Qwen3-30B-A3B-Q4_K_M.gguf") {_,c->
+        verifyStream(c,c.chat(question,true).put("max_tokens",64))
+    }
+
+    @Test(timeout=150000) fun activityRecreationAndBackground() {
+        val model=Library(app).models().firstOrNull{it.file==small}
+        assumeTrue("Import required GGUF",model!=null)
+        ActivityScenario.launch(MainActivity::class.java).use { scene->
+            lateinit var studio:Studio
+            scene.onActivity {
+                studio=ViewModelProvider(it)[Studio::class.java]
+                studio.load(requireNotNull(model))
+            }
+            try {
+                waitFor{!studio.state.value.busy}
+                scene.onActivity {studio.startLan(Random.nextInt(23000,48000),true)}
+                waitFor{!studio.lan.state.value.starting}
+                assertTrue(studio.lan.state.value.error,studio.lan.state.value.running)
+                val client=Client(studio)
+                scene.recreate()
+                scene.onActivity {
+                    assertSame(studio,ViewModelProvider(it)[Studio::class.java])
+                    assertTrue(studio.lan.key()==client.token)
+                }
+                val req=client.chat("星空。".repeat(100)+"\n"+question,true)
+                client.begin(req.toString()).use { socket->
+                    waitFor(8000){studio.state.value.stage==Stage.LAN}
+                    scene.moveToState(Lifecycle.State.CREATED)
+                    val response=socket.getInputStream().readBytes().decodeToString()
+                    assertTrue(response.startsWith("HTTP/1.1 200 "))
+                    assertTrue(response.contains("data: [DONE]"))
+                    val answer=response.lineSequence().filter {it.startsWith("data: {")}
+                        .mapNotNull {JSONObject(it.substring(6)).getJSONArray("choices").optJSONObject(0)}
+                        .joinToString("") {it.getJSONObject("delta").optString("content")}
+                    assertTrue(answer,answer.contains("北京"))
+                }
+                client.request(200)
+                scene.moveToState(Lifecycle.State.RESUMED)
+                scene.onActivity {
+                    assertTrue(studio.lan.state.value.running)
+                    assertEquals(1,studio.lan.state.value.completed)
+                    assertEquals(model,studio.state.value.loaded)
+                }
+                Log.i("StellaLinkTest","API activity recreated, HTTPS reply in background, model preserved")
+            } finally {studio.stopLan()}
+        }
+    }
+
+    @Test fun deepSeekTextStream()=host(deep=true) {_,c->
+        verifyStream(c,c.chat(question,true))
+    }
+
+    /** Explicit USB-paired integration test only. The ephemeral HTTPS session is
+     * delivered to the authorized ADB client in memory. Never print that status.
+     * The chat itself must come from another device, on the LAN address. */
+    @Test fun pairedClient() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("paired")=="yes")
+        host {studio,client->
+            val ticket=JSONObject().put("url",client.endpoint.toString()).put("key",client.token)
+                .put("model",client.model).put("sha256",studio.lan.state.value.fingerprint)
+                .put("certificate",requireNotNull(studio.lan.pem()))
+            runner.sendStatus(81,Bundle().apply {
+                putString("ephemeral",Base64.encodeToString(ticket.toString().toByteArray(),Base64.NO_WRAP))
+            })
+            waitFor(65000){studio.lan.state.value.external && studio.lan.state.value.completed==1}
+        }
+    }
+}

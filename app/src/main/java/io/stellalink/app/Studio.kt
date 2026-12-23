@@ -1,0 +1,508 @@
+package io.stellalink.app
+
+import android.app.Application
+import android.net.Uri
+import androidx.core.net.toUri
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
+import java.util.concurrent.Executors
+import kotlin.random.Random
+
+enum class Page { CHAT, MODELS, DEVICE }
+enum class Stage { IDLE, CHECKING, OPENING, INPUT, OUTPUT, LAN, CLOSING }
+
+data class Metrics(
+    val prompt:Int, val reused:Int, val generated:Int, val ttft:Double, val speed:Double,
+    val p95:Double, val hits:Long,val calls:Long,val read:Long,val cached:Long,val stopped:Boolean,
+    val eos:Boolean,val gpuCalls:Long,val kvStorageBytes:Long
+) {
+    constructor(v:DoubleArray):this(v[0].toInt(),v[1].toInt(),v[2].toInt(),v[4],v[5],v[6],
+        v[7].toLong(),v[8].toLong(),v[9].toLong(),v[10].toLong(),v[11]!=0.0,v[12]!=0.0,v[13].toLong(),v[14].toLong())
+    fun summary():String=buildList {
+        if(stopped) add("已停止") else if(!eos) add("达到上限")
+        add("$generated token")
+        if(speed>0) add(generationRate(speed))
+        if(ttft>0) add("首字 ${decimal(ttft/1000,2)} s")
+    }.joinToString("  ·  ")
+}
+
+data class Screen(
+    val catalog:List<Model>, val config:Config,val memory:Memory,
+    val page:Page=Page.CHAT,val loaded:Model?=null,val activeCache:Int=0,
+    val loading:Model?=null,val backend:String="",val hardware:String="",
+    val stage:Stage=Stage.IDLE,val history:List<Conversation> = emptyList(),
+    val chat:Conversation=Conversation(),val metrics:Metrics?=null,val draft:String="",
+    val processed:Int=0,val prompt:Int=0,val generated:Int=0,val speed:Double=0.0,
+    val stopping:Boolean=false,val notice:String?=null,val probing:Boolean=false,val layer:Int=0,
+    val generationStart:Long=0, val browsing:Boolean=false, val allocation:Allocation?=null
+) {
+    val busy get()=stage!=Stage.IDLE
+    val streaming get()=stage==Stage.INPUT || stage==Stage.OUTPUT
+}
+
+class Studio(private val app:Application) : AndroidViewModel(app) {
+    private val library=Library(app)
+    private val work=Executors.newSingleThreadExecutor()
+    private val data=MutableStateFlow(Screen(library.models(),library.config(),app.memory()))
+    val state=data.asStateFlow()
+    @get:JvmName("lanAccess")
+    internal val lan=LanAccess(app,::acceptRemote,::cancelRemote)
+    private var remoteJob:ApiCall?=null
+    @Volatile private var engine=0L
+    @Volatile private var abort=false
+    @Volatile private var interrupted:String?=null
+    @Volatile private var releaseOnFinish=false
+    private val thermal=app.getSystemService(PowerManager::class.java)
+    private val heatChanged=PowerManager.OnThermalStatusChangedListener { status ->
+        refresh()
+        if(status>=PowerManager.THERMAL_STATUS_SEVERE) pause("设备温度较高，已暂停推理")
+    }
+    init {
+        thermal.addThermalStatusListener(heatChanged)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { Transfers.restore(app) }.onFailure { message("上次的下载记录无法读取") }
+        }
+        viewModelScope.launch {
+            Transfers.status.collect { task ->
+                if(task?.phase==Phase.READY && task.detail.isEmpty()) {
+                    work.execute {
+                        val result=runCatching {
+                            val uri=task.uri.toUri()
+                            check(!ModelTransfer.ownedPending(app,uri)) {"文件还在写入"}
+                            val model=library.inspect(uri,downloaded=true)
+                            synchronized(this@Studio) {
+                                val current=data.value.catalog
+                                val previous=current.firstOrNull{it.uri==model.uri && it.size==model.size}
+                                val models=(listOf(model.copy(custom=previous?.custom))+current).distinctBy {it.uri}
+                                library.remember(models)
+                                data.update {it.copy(catalog=models,memory=app.memory())}
+                            }
+                            "已加入本地模型，可以加载使用"
+                        }.getOrElse {"文件已保存，未加入本地模型。"+explain(it)}
+                        runCatching { Transfers.consumed(task.id,result) }.onFailure {message("下载记录保存失败")}
+                    }
+                }
+            }
+        }
+        work.execute {
+            val old=data.value.catalog
+            if(old.any {it.layerBudget==0L || it.archCode<0 || it.headBytes==0L}) {
+                val updated=old.map { model ->
+                    if(model.layerBudget!=0L && model.archCode>=0 && model.headBytes!=0L) model
+                    else runCatching {library.inspect(model.uri.toUri(),downloaded=true).copy(custom=model.custom)}.getOrDefault(model)
+                }
+                synchronized(this) {
+                    val merged=updated.map { item->
+                        val previous=data.value.catalog.firstOrNull{it.uri==item.uri}
+                        item.copy(custom=previous?.custom)
+                    }
+                    library.remember(merged)
+                    data.update {it.copy(catalog=merged)}
+                }
+            }
+            runCatching { library.conversations() }
+                .onSuccess { list -> data.update { it.copy(history=list) } }
+                .onFailure { message("无法读取本地会话记录") }
+        }
+        probe()
+    }
+    fun probe() {
+        if(data.value.probing || data.value.busy) return
+        data.update {it.copy(probing=true)}
+        work.execute {
+            val device=runCatching{Native.devices()}.getOrDefault("无法获取硬件信息")
+            data.update {it.copy(hardware=device,probing=false)}
+        }
+    }
+    fun refresh() { data.update {it.copy(memory=app.memory())} }
+    fun navigate(page:Page) { data.update {it.copy(page=page)};refresh() }
+    fun catalog(browse:Boolean=false) {
+        data.update {it.copy(page=Page.MODELS,browsing=browse)}
+        refresh()
+    }
+    fun message(text:String?) {data.update {it.copy(notice=text)}}
+    // Keep the Android instrumentation entry point identical across build variants.
+    @JvmName("transfer")
+    internal fun transfer(action:(Application)->Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {action(app)}.onFailure {message(networkError(it))}
+        }
+    }
+    fun draft(text:String) {data.update {it.copy(draft=text)}}
+
+    private fun explain(e:Throwable):String = when(e) {
+        is SecurityException, is FileNotFoundException -> "文件已移动或读取授权失效，请重新导入本地模型"
+        is OutOfMemoryError -> "可用内存不足，模型已释放"
+        else -> e.message?.take(220) ?: "操作失败，请重新选择本地文件"
+    }
+
+    @Synchronized private fun submit(stage:Stage,model:Model?=null,block:()->Unit) {
+        if(data.value.busy) return
+        abort=false
+        interrupted=null
+        releaseOnFinish=false
+        data.update {it.copy(stage=stage,loading=model,stopping=false,notice=null)}
+        work.execute {
+            try {block()}
+            catch(e:Throwable) {
+                if(e is OutOfMemoryError) closeEngine()
+                message(explain(e))
+            } finally {
+                if(releaseOnFinish) closeEngine()
+                data.update {it.copy(stage=Stage.IDLE,loading=null,stopping=false,memory=app.memory())}
+            }
+        }
+    }
+
+    fun importFiles(uris:List<Uri>) {
+        if(uris.isEmpty()) return
+        submit(Stage.CHECKING) {
+            val found=mutableListOf<Model>()
+            var issue:String?=null
+            for(uri in uris.distinct().take(16)) {
+                try {
+                    val item=library.inspect(uri)
+                    val previous=data.value.catalog.firstOrNull{it.uri==item.uri && it.size==item.size}
+                    found+=item.copy(custom=previous?.custom)
+                }
+                catch(e:Exception) {issue=explain(e)}
+            }
+            if(found.isEmpty()) {message(issue?:"没有可用的模型");return@submit}
+            val all=(found+data.value.catalog).distinctBy{it.uri}
+            library.remember(all)
+            data.update {it.copy(catalog=all,page=Page.MODELS,browsing=false,notice=issue)}
+            if(found.size==1 && issue==null) {
+                val model=found.single()
+                if(model.allocation(data.value.preferences(model),app.memory()).fits &&
+                    data.value.loaded==null && !releaseOnFinish) openEngine(model)
+            }
+        }
+    }
+    fun remove(model:Model) {
+        submit(Stage.CLOSING) {
+            if(model.uri==data.value.loaded?.uri) closeEngine()
+            val next=data.value.catalog.filterNot{it.uri==model.uri}
+            library.forget(model.uri)
+            library.remember(next)
+            data.update {it.copy(catalog=next)}
+        }
+    }
+    private fun closeEngine() {
+        lan.stop()
+        val old=engine
+        engine=0L
+        if(old!=0L) Native.close(old)
+        data.update {it.copy(loaded=null,backend="",activeCache=0,allocation=null)}
+    }
+    fun unload()=submit(Stage.CLOSING){closeEngine()}
+    fun load(model:Model) = submit(Stage.OPENING,model) {openEngine(data.value.catalog.firstOrNull{it.uri==model.uri} ?: model)}
+
+    private fun openEngine(model:Model) {
+        data.update {it.copy(stage=Stage.OPENING,loading=model)}
+        closeEngine()
+        val selected=data.value.preferences(model)
+        val config=selected.forModel(model)
+        val now=app.memory()
+        val plan=model.allocation(config,now)
+        check(now.heat<PowerManager.THERMAL_STATUS_SEVERE) {"请等手机降温后再加载"}
+        check(plan.storageFits) {"存储不足，KV 缓存最多需要 ${capacity(plan.storageBytes)}，请缩短上下文"}
+        check(plan.fits) {
+            "预计至少需要 ${gib(plan.base)}，当前安全预算 ${gib(plan.budget)}。请减小上下文或稍后重试。"
+        }
+        library.withFile(model.uri) {file ->
+            check(file.statSize==model.size) {"文件内容已改变，请重新导入"}
+            check(!releaseOnFinish) {"已取消加载"}
+            engine=library.withScratch(plan.storageBytes>0L) { scratch ->
+                Native.open(file.fd,config.context,config.threads,plan.cacheMiB,plan.budget,config.gpu,
+                    scratch,plan.streaming,config.dotOnly,plan.gpuContext)
+            }
+        }
+        val path=Native.backend(engine)
+        data.update {s ->
+            val same=s.chat.model==model.uri
+            val notice=when {
+                path.contains("回退原因") -> "已切回 CPU · "+path.fallbackReason()
+                selected.gpu!=config.gpu -> "已使用 CPU · "+(model.pathIssue(selected.gpu) ?: "可在此模型的推理设置里单独启用加速")
+                selected.context>model.maxContext -> "已按模型上限使用 ${config.context} token 上下文"
+                model.moe && plan.cacheMiB<selected.cacheMiB -> "专家缓存已按可用内存调至 ${plan.cacheMiB} MiB"
+                plan.gpuContext in 1 until config.context -> "GPU 缓存超出 ${plan.gpuContext} 个位置后转到 CPU，KV 使用"+
+                    if(plan.storageBytes>0) "存储辅助" else "内存"
+                plan.gpuContext>0 && plan.storageBytes>0 -> "已启用全层 Vulkan，必要时可将 KV 转入存储"
+                plan.storageBytes>0 -> "已启用存储辅助 KV 缓存"
+                else -> s.notice
+            }
+            s.copy(loaded=model,backend=path,activeCache=plan.cacheMiB,allocation=plan,
+                page=Page.CHAT,metrics=null,chat=if(same) s.chat else Conversation(model=model.uri),
+                draft=s.draft,notice=notice)
+        }
+    }
+    @Synchronized fun profile(model:Model,value:Config?) {
+        val s=data.value
+        if(s.busy) return
+        val item=s.catalog.firstOrNull {it.uri==model.uri} ?: return
+        val edited=item.copy(custom=value)
+        val list=s.catalog.map { if(it.uri==edited.uri) edited else it }
+        val active=s.loaded?.uri==item.uri
+        val old=s.effective(item)
+        val now=s.effective(edited)
+        library.remember(list)
+        data.update {it.copy(catalog=list,loaded=if(active) edited else it.loaded)}
+        if(active && old.requiresReload(now)) load(edited)
+    }
+    private fun Config.requiresReload(other:Config) = threads!=other.threads || cacheMiB!=other.cacheMiB ||
+        dotOnly!=other.dotOnly || context!=other.context || kvMode!=other.kvMode || gpu!=other.gpu || (gpu.fullGpu && gpuKvLimit!=other.gpuKvLimit)
+
+    @Synchronized fun settings(config:Config) {
+        val s=data.value
+        if(s.busy) return
+        val old=s.config
+        library.configure(config)
+        data.update{it.copy(config=config)}
+        val active=s.loaded
+        if(active!=null && active.custom==null && old.forModel(active).requiresReload(config.forModel(active)))
+            load(active)
+    }
+    @Synchronized fun fresh() {
+        if(data.value.busy) return
+        data.update {it.copy(page=Page.CHAT,chat=Conversation(model=it.loaded?.uri.orEmpty()),draft="",metrics=null)}
+        work.execute {
+            if(engine!=0L) {
+                Native.reset(engine)
+                val actual=Native.backend(engine)
+                data.update {it.copy(backend=actual)}
+            }
+        }
+    }
+    @Synchronized fun restore(item:Conversation) {
+        val s=data.value
+        if(s.busy) return
+        data.update {it.copy(chat=item,draft="",page=Page.CHAT,metrics=null)}
+        if(item.model!=s.loaded?.uri) {
+            val m=s.catalog.find{it.uri==item.model}
+            if(m!=null) load(m)
+            else {
+                if(s.loaded!=null) unload()
+                message("模型未在本地列表中，重新导入后可继续对话")
+            }
+        }
+    }
+    @Synchronized fun delete(item:Conversation) {
+        if(data.value.busy) return
+        if(data.value.chat.id==item.id) fresh()
+        data.update {it.copy(history=it.history.filterNot {h->h.id==item.id})}
+        work.execute {save()}
+    }
+    private fun save() {
+        try {library.save(data.value.history)}
+        catch(e:Exception) {message("无法保存会话，请检查剩余空间")}
+    }
+
+
+    @Synchronized fun startLan(port:Int,tls:Boolean) {
+        val s=data.value
+        val model=s.loaded
+        if(s.busy || model==null || engine==0L) {message("请先加载模型并等待当前任务结束");return}
+        if(app.memory().heat>=PowerManager.THERMAL_STATUS_SEVERE) {message("请等手机降温后再开启");return}
+        lan.start(model.apiName,port,tls)
+    }
+    fun stopLan()=lan.stop()
+
+    // A reservation is shared with submit(). There is only one physical engine.
+    // Never queue private prompts behind another client or another model load.
+    @Synchronized private fun acceptRemote(job:ApiCall) {
+        val s=data.value
+        if(!lan.owns(job.host) || job.cancelled) unavailable()
+        if(s.busy || remoteJob!=null) occupied()
+        val model=s.loaded ?: unavailable()
+        if(engine==0L || model.apiName!=job.host.model) unavailable()
+        val mem=app.memory()
+        if(mem.low || mem.available<mem.threshold || mem.heat>=PowerManager.THERMAL_STATUS_SEVERE)
+            throw ApiFault(503,"device_busy","手机内存紧张或温度过高。")
+        abort=false
+        interrupted=null
+        releaseOnFinish=false
+        remoteJob=job
+        data.update { it.copy(stage=Stage.LAN,processed=0,prompt=0,generated=0,
+            stopping=false,speed=0.0,layer=0,generationStart=SystemClock.elapsedRealtime()) }
+        work.execute {runRemote(job,model,s.effective(model))}
+    }
+
+    @Synchronized private fun cancelRemote(job:ApiCall) {
+        if(remoteJob===job) stop()
+    }
+
+    private fun runRemote(job:ApiCall,model:Model,config:Config) {
+        var wake:PowerManager.WakeLock?=null
+        var reset=false
+        try {
+            if(abort || job.cancelled || !lan.owns(job.host)) unavailable()
+            wake=thermal.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"StellaLink:LanInference").apply {
+                setReferenceCounted(false)
+                acquire(30*60*1000L)
+            }
+            var held=SystemClock.elapsedRealtime()
+            val request=job.request
+            val prompt=ChatTemplate.forModel(model,request.turns,false,request.system)
+            val limit=request.requestedLimit?.let {
+                if(config.limit>0) minOf(config.limit,it) else it
+            } ?: config.limit
+            val output=AnswerFilter(request.stop,job::offer)
+            // Neither previous on-device chats nor the last client can supply KV to this request.
+            reset=true
+            Native.reset(engine)
+            if(abort || job.cancelled || !lan.owns(job.host)) unavailable()
+            var checked=0L
+            val stats=Metrics(Native.generate(engine,prompt.bytes,prompt.boundaries,
+                limit,request.temperature ?: config.temperature,request.seed,request.topP
+            ) {chunk,processed,total,count,speed,layer->
+                if(job.cancelled || abort) return@generate false
+                job.started=true
+                val now=SystemClock.elapsedRealtime()
+                if(now-checked>=700) {
+                    checked=now
+                    val m=app.memory()
+                    if(m.low || m.available<m.threshold) {
+                        releaseOnFinish=true
+                        interrupted="手机内存不足，已停止局域网推理并释放模型"
+                        abort=true
+                    } else if(m.heat>=PowerManager.THERMAL_STATUS_SEVERE) {
+                        interrupted="手机温度较高，已停止局域网推理"
+                        abort=true
+                    }
+                    if(now-held>=20*60*1000L) { wake.acquire(30*60*1000L);held=now }
+                }
+                if(chunk.isNotEmpty()) output.push(chunk)
+                data.update {it.copy(processed=processed,prompt=total,generated=count,speed=speed,layer=layer)}
+                !abort && !job.cancelled && !output.stopped
+            })
+            if(!job.cancelled) output.push(ByteArray(0),final=true)
+            job.match=output.stopped
+            job.result=stats
+            if(interrupted!=null) job.failure=ApiFault(503,"device_busy","手机当前无法继续推理。")
+        } catch(e:Throwable) {
+            if(e is OutOfMemoryError) releaseOnFinish=true
+            job.failure=when {
+                e is ApiFault -> e
+                e.message?.contains("上下文")==true -> ApiFault(400,"context_length_exceeded","输入超过手机当前上下文，请缩短消息。")
+                e is IllegalArgumentException -> ApiFault(400,"invalid_request","请检查文本和生成参数。")
+                else -> ApiFault(500,"inference_error","手机推理失败，请在手机上检查模型。")
+            }
+        } finally {
+            if(reset && engine!=0L && !releaseOnFinish) {
+                try {
+                    Native.reset(engine)
+                    val name=Native.backend(engine)
+                    data.update {it.copy(backend=name)}
+                } catch(_:Throwable) {
+                    releaseOnFinish=true
+                    job.failure=ApiFault(500,"reset_failed","模型状态无法重置，服务已停止。")
+                }
+            }
+            runCatching { if(wake?.isHeld==true) wake.release() }
+            synchronized(this) {
+                if(releaseOnFinish) closeEngine()
+                remoteJob=null
+                data.update {it.copy(stage=Stage.IDLE,stopping=false,processed=0,prompt=0,
+                    generated=0,speed=0.0,layer=0,memory=app.memory(),notice=interrupted ?: it.notice)}
+                job.done=true
+            }
+        }
+    }
+
+    @Synchronized fun stop() {
+        abort=true
+        if(data.value.streaming || data.value.stage==Stage.LAN) data.update { it.copy(stopping=true) }
+        Native.stop(engine)
+    }
+    @Synchronized fun pause(reason:String) {
+        if(!data.value.streaming && data.value.stage!=Stage.LAN) return
+        interrupted=reason
+        stop()
+    }
+    @Synchronized fun releaseForPressure() {
+        if(data.value.loaded==null && data.value.loading==null) return
+        if(data.value.busy) {
+            releaseOnFinish=true
+            pause("可用内存不足，已停止生成并释放模型")
+        } else {
+            unload()
+            message("系统内存紧张，已释放模型")
+        }
+    }
+
+    fun send() {
+        val s=data.value
+        val text=s.draft.trim()
+        if(s.busy || text.isBlank() || s.loaded==null) return
+        if(app.memory().heat>=PowerManager.THERMAL_STATUS_SEVERE) {
+            message("手机温度较高，请稍后再试")
+            return
+        }
+        val input=s.chat.turns+Turn(true,text)
+        val reply=Turn(false,"",thinking=s.effective(s.loaded).thinking)
+        val started=s.chat.copy(model=s.loaded.uri,time=System.currentTimeMillis(),turns=input+reply)
+        submit(Stage.INPUT) {
+            val config=s.effective(s.loaded)
+            val prompt=ChatTemplate.forModel(s.loaded,input,config.thinking)
+            val raw=ByteArrayOutputStream()
+            data.update {it.copy(draft="",chat=started,processed=0,prompt=0,generated=0,speed=0.0,
+                metrics=null,layer=0,generationStart=SystemClock.elapsedRealtime())}
+            var last=SystemClock.elapsedRealtime()
+            try {
+                val stats=Native.generate(engine,prompt.bytes,prompt.boundaries,
+                    config.limit,config.temperature,Random.nextInt()) {chunk,processed,total,count,speed,layer->
+                    raw.write(chunk)
+                    val current=SystemClock.elapsedRealtime()
+                    if(current-last>=700) {
+                        last=current
+                        val m=app.memory()
+                        if(m.low || m.available<m.threshold) {
+                            releaseOnFinish=true;interrupted="内存不足，已停止并释放模型";abort=true
+                        }
+                    }
+                    if(layer>0) {
+                        data.update {it.copy(processed=processed,prompt=total,generated=count,speed=speed,layer=layer)}
+                        return@generate !abort
+                    }
+                    val output=if(count>0) raw.toString("UTF-8").trimEnd('\uFFFD') else ""
+                    data.update { prev->prev.copy(stage=if(count>0) Stage.OUTPUT else Stage.INPUT,
+                        chat=started.copy(turns=input+reply.copy(text=output)),processed=processed,
+                        prompt=total,generated=count,speed=speed,layer=layer) }
+                    !abort
+                }
+                val result=Metrics(stats)
+                val actual=Native.backend(engine)
+                data.update {it.copy(backend=actual)}
+                val answer=raw.toString("UTF-8").trimEnd('\uFFFD')
+                if(answer.isBlank()) {
+                    data.update {it.copy(chat=s.chat,draft=text,notice=interrupted?:
+                        (if(result.stopped) "已停止" else "模型没有返回文本，请换个问题"))}
+                } else {
+                    val final=started.copy(turns=input+reply.copy(text=answer,note=result.summary()))
+                    data.update {it.copy(chat=final,metrics=result,notice=interrupted,
+                        history=listOf(final)+it.history.filterNot {h->h.id==final.id})}
+                    save()
+                }
+            } catch(e:Throwable) {
+                data.update {it.copy(chat=s.chat,draft=text)}
+                throw e
+            }
+        }
+    }
+    override fun onCleared() {
+        lan.stop()
+        thermal.removeThermalStatusListener(heatChanged)
+        stop()
+        work.execute {closeEngine()}
+        work.shutdown()
+    }
+}

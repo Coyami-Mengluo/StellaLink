@@ -1,0 +1,206 @@
+package io.stellalink.app
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private fun copyValue(context:Context,label:String,value:String,sensitive:Boolean=false) {
+    val clip=ClipData.newPlainText(label,value)
+    if(sensitive) clip.description.extras=PersistableBundle().apply {
+        putBoolean("android.content.extra.IS_SENSITIVE",true)
+    }
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+    if(Build.VERSION.SDK_INT<33) Toast.makeText(context,label+"已复制",Toast.LENGTH_SHORT).show()
+}
+
+@Composable private fun ConnectionValue(label:String,value:String) {
+    val context=LocalContext.current
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            Hint(label)
+            Text(value,color=palette.onSurface,fontSize=14.sp,lineHeight=20.sp,fontFamily=FontFamily.Monospace)
+        }
+        Tool(Mark.Copy,"复制"+label,tint=palette.primary) {copyValue(context,label,value)}
+    }
+}
+
+@Composable internal fun LanPanel(state:Screen,studio:Studio) {
+    val status by studio.lan.state.collectAsStateWithLifecycle()
+    var show by rememberSaveable {mutableStateOf(false)}
+    val remote=state.stage==Stage.LAN
+    Panel {
+        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)) {
+            Symbol(Mark.Code,palette.primary,20.dp)
+            Heading("局域网 API",Modifier.weight(1f))
+            Dot(if(status.running) palette.secondary else palette.outline)
+            Hint(when {
+                status.starting -> "启动中"
+                remote -> "推理中"
+                status.running -> "已开启"
+                else -> "已关闭"
+            })
+        }
+        when {
+            status.running -> {
+                Text(status.url,fontFamily=FontFamily.Monospace,fontSize=14.sp,color=palette.onSurface)
+                Hint(if(remote) "正在处理 "+state.processed+" / "+state.prompt+"，已生成 "+state.generated+" token"
+                    else status.model+"  ·  已完成 "+status.completed+" 次请求")
+            }
+            status.error!=null -> Hint(requireNotNull(status.error),color=palette.error)
+            else -> Hint("让同一网络的设备使用手机上加载的模型，支持 OpenAI 格式的文本对话和流式输出。")
+        }
+        if(remote) OutlinedButton(onClick=studio::stop,enabled=!state.stopping,modifier=Modifier.fillMaxWidth()) {
+            Text(if(state.stopping) "正在停止…" else "停止本次生成")
+        }
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+            if(status.enabled) {
+                OutlinedButton(onClick=studio::stopLan,modifier=Modifier.weight(1f)) {Text("关闭服务",color=palette.error)}
+                StarButton("连接信息",Modifier.weight(1f),enabled=status.running) { show=true }
+            } else {
+                StarButton("设置局域网 API",Modifier.fillMaxWidth(),enabled=!state.busy,icon=Mark.Code){ show=true }
+            }
+        }
+    }
+    if(show) LanSheet(state,studio,status){show=false}
+}
+
+@Composable private fun LanSheet(state:Screen,studio:Studio,status:LanState,close:()->Unit) {
+    val context=LocalContext.current
+    val scope=rememberCoroutineScope()
+    var port by rememberSaveable {mutableStateOf("8080")}
+    var https by rememberSaveable {mutableStateOf(true)}
+    var confirmHttp by remember {mutableStateOf(false)}
+    var reveal by remember(status.url) {mutableStateOf(false)}
+    val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-pem-file")) {uri->
+        val pem=studio.lan.pem()
+        if(uri!=null && pem!=null) scope.launch {
+            val ok=withContext(Dispatchers.IO) {
+                runCatching {
+                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use{it.write(pem.toByteArray())}
+                }.isSuccess
+            }
+            Toast.makeText(context,if(ok)"本次服务证书已导出" else "无法保存证书",Toast.LENGTH_SHORT).show()
+        }
+    }
+    Sheet(if(status.running) "连接信息" else "局域网 API",close) {
+        Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()),
+            verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            status.error?.let {Hint(it,color=palette.error)}
+            if(status.running) {
+                Hint(if(status.external) "已收到其他设备的请求，本次已完成 "+status.completed+" 次对话。"
+                    else "在同一局域网的客户端选择 OpenAI 兼容服务，填写以下三项。")
+                Panel {
+                    ConnectionValue("服务地址  ·  Base URL",status.url)
+                    HorizontalDivider(color=palette.outlineVariant)
+                    ConnectionValue("模型 ID",status.model)
+                    HorizontalDivider(color=palette.outlineVariant)
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                            Hint("访问密钥  ·  API Key")
+                            Text("•••• •••• ••••",color=palette.onSurface)
+                        }
+                        TextButton(onClick={reveal=true}) {Text("查看")}
+                        Tool(Mark.Copy,"复制访问密钥",tint=palette.primary) {
+                            studio.lan.key()?.let{copyValue(context,"访问密钥",it,true)}
+                        }
+                    }
+                }
+                if(status.fingerprint.isNotBlank()) {
+                    Panel {
+                        Heading("信任本次 HTTPS 连接")
+                        Hint("将导出的证书交给客户端，仅用于校验此服务。重新开启后需更新证书。")
+                        ConnectionValue("证书指纹  ·  SHA-256",status.fingerprint)
+                        OutlinedButton(onClick={export.launch("StellaLink.pem")},modifier=Modifier.fillMaxWidth()) {
+                            Text("导出本次服务证书")
+                        }
+                    }
+                } else Hint("正在使用 HTTP 明文连接。请只在可信网络中使用。",color=palette.error)
+                Panel {
+                    Text("GET  /v1/models\nPOST /v1/chat/completions",fontFamily=FontFamily.Monospace,
+                        color=palette.onSurface,fontSize=13.sp,lineHeight=21.sp)
+                    Hint("请求头使用 Authorization: Bearer 加空格与访问密钥。应用不会保存远端对话。")
+                }
+                Hint("密钥只在本次服务期间有效。关闭后再开启会更换密钥。")
+            } else if(status.starting) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Hint("正在检查本地网络并启动服务…")
+            } else {
+                Panel {
+                    Heading("共享当前模型")
+                    val model=state.loaded
+                    if(model==null) {
+                        Hint("先在本地模型里加载一个 GGUF，再回来开启服务。")
+                        OutlinedButton(onClick={close();studio.catalog()},modifier=Modifier.fillMaxWidth()) {
+                            Text("前往本地模型")
+                        }
+                    } else {
+                        Text(model.apiName,color=palette.onSurface,fontSize=15.sp)
+                        Hint("每次只处理一条请求。远端消息与手机对话分开，不写入历史记录。")
+                    }
+                }
+                Panel {
+                    OutlinedTextField(value=port,onValueChange={v->
+                        if(v.length<=5 && v.all{it in '0'..'9'}) port=v
+                    },modifier=Modifier.fillMaxWidth(),singleLine=true,label={Text("监听端口")},
+                        keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number,imeAction=ImeAction.Done),
+                        isError=port.toIntOrNull() !in 1024..65535)
+                    if(port.toIntOrNull() !in 1024..65535) Hint("请输入 1024 至 65535",color=palette.error)
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                        Text("HTTPS 加密",Modifier.weight(1f),color=palette.onSurface)
+                        Switch(checked=https,onCheckedChange={https=it})
+                    }
+                    if(https) Hint("使用临时证书。客户端需支持指定受信任的证书文件。")
+                    else Hint("HTTP 不加密密钥、问题和回答。请仅用于可信的私人网络。",color=palette.error)
+                }
+                Hint("仅监听当前 Wi-Fi 或以太网的内网 IPv4 地址。开启后允许后台处理请求，可能增加耗电。网络断开、模型重新加载或退出应用时自动关闭。")
+                Hint("请勿对外转发端口。只把密钥交给可信的设备。")
+            }
+            if(status.enabled) {
+                OutlinedButton(onClick=studio::stopLan,modifier=Modifier.fillMaxWidth()) {Text("关闭服务",color=palette.error)}
+            } else StarButton("开启服务",Modifier.fillMaxWidth(),enabled=state.loaded!=null && !state.busy &&
+                    port.toIntOrNull() in 1024..65535,icon=if(https) Mark.Lock else Mark.Code) {
+                if(https) studio.startLan(port.toInt(),true) else confirmHttp=true
+            }
+            Spacer(Modifier.height(3.dp))
+        }
+    }
+    if(confirmHttp) Confirm("用 HTTP 开启？","同一网络上的其他人可能截获密钥和对话内容。仅在你信任的私人网络中使用。",
+        "开启 HTTP",{confirmHttp=false}) {
+        confirmHttp=false
+        studio.startLan(port.toInt(),false)
+    }
+    if(reveal && status.running) {
+        val key=studio.lan.key().orEmpty()
+        AlertDialog(onDismissRequest={reveal=false},properties=DialogProperties(securePolicy=SecureFlagPolicy.SecureOn),
+            title={Text("本次访问密钥")},text={Text(key,fontFamily=FontFamily.Monospace)},
+            confirmButton={TextButton(onClick={copyValue(context,"访问密钥",key,true);reveal=false}) {Text("复制密钥")}},
+            dismissButton={TextButton(onClick={reveal=false}) {Text("关闭")}})
+    }
+}

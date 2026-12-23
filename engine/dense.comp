@@ -1,0 +1,708 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "dense_lut.h"
+#ifndef BASIC_DOT
+#extension GL_EXT_spirv_intrinsics : require
+#endif
+#ifndef PORTABLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#ifdef BASIC_DOT
+int sdot(int a,int b,int packedFormat) {
+    int d=0;
+    for(int i=0;i<4;i++) d+=bitfieldExtract(a,i*8,8)*bitfieldExtract(b,i*8,8);
+    return d;
+}
+#else
+spirv_instruction (capabilities = [6018, 6019], id = 4450)
+int sdot(int a, int b, spirv_literal int packedFormat);
+#endif
+
+// Portable variants split a 64-thread workgroup into logical sets of 16.
+// They use shared memory and workgroup barriers with uniform control flow.
+// No subgroup operation, size control, or wave layout is required.
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint op=0;
+layout(constant_id=1) const uint kind=8;
+layout(constant_id=2) const uint tile=1;
+layout(constant_id=3) const uint headDim=128;
+layout(constant_id=4) const uint adjacent=0;
+layout(constant_id=5) const uint gelu=0;
+layout(constant_id=6) const uint rotDim=128;
+layout(set=0,binding=0,std430) restrict buffer Scratch { uint s[]; };
+layout(set=0,binding=1,std430) readonly restrict buffer Layer { uint w[]; };
+layout(set=0,binding=2,std430) restrict buffer Cache { uint kv[]; };
+layout(push_constant) uniform Params {
+    uint src,dst,base,cols;
+    uint rows,stride,aux,extra;
+    uint heads,kvHeads,capacity,batch;
+    float epsilon;
+    uint window;
+    float scoreScale,scoreCap,embedScale,logitCap;
+} p;
+#ifdef PORTABLE
+#define T gl_LocalInvocationIndex
+#define LANE (T&15u)
+#define ROW (gl_WorkGroupID.x*4+T/16)
+#else
+#define LANE gl_SubgroupInvocationID
+#define T (gl_SubgroupID*16+LANE)
+#define ROW (gl_WorkGroupID.x*4+gl_SubgroupID)
+#endif
+#define AT (gl_WorkGroupID.x*64+T)
+#define TOKEN gl_WorkGroupID.y
+
+float getf(uint index) {return uintBitsToFloat(s[index]);}
+void putf(uint index,float v) {s[index]=floatBitsToUint(v);}
+uint read8(uint b) {return bitfieldExtract(w[b>>2],int((b&3)*8),8);}
+uint read16(uint b) {return bitfieldExtract(w[b>>2],int((b&2)*8),16);}
+uint read32(uint b) {
+    uint v=w[b>>2];
+    if((b&2)!=0) v=(v>>16)|(w[(b>>2)+1]<<16);
+    return v;
+}
+// Group-local metadata. The same decoder feeds embeddings and projections.
+// lo/hi are byte addresses except for transposed tiles. IQ tables are immutable
+// in scratch and all entries use GGUF little-endian byte order.
+uint nibble(uint b,uint i) {return (read8(b+i/2)>>(4*(i&1)))&15;}
+int scale3(uint b,uint i) {
+    uint lo=(read8(b+96+(i&7))>>(4*(i/8)))&15;
+    uint hi=(read8(b+104+(i&3))>>(2*(i/4)))&3;
+    return int(lo+16*hi)-32;
+}
+uint tableByte(uint start,uint i) {
+    return (s[start+i/4]>>(8*(i&3)))&255;
+}
+uint expandBits(uint b) {
+    return (b&1)|((b&2)<<7)|((b&4)<<14)|((b&8)<<21);
+}
+uint sign4(uint v,uint bits) {
+    // IQ2/3 codebooks contain strictly positive bytes so +1 cannot carry.
+    uint m=expandBits(bits);
+    return (v^(m*255u))+m;
+}
+uint lookup4(uint index,uint table) {
+    uint x=0;
+    for(uint i=0;i<4;i++) x|=tableByte(table,(index>>(8*i))&15)<<(8*i);
+    return x;
+}
+struct Block {
+    uint lo,hi,g;
+    float scale,bias;
+    int a,b;
+};
+// Preserve the GGUF bytes in device memory. Adjacent blocks can start
+// on different halfwords, including the second 34-byte Q8_0 block.
+Block decode(uint addr,uint group) {
+    uint g=group&7;
+    Block d;
+    d.a=1;d.b=1;d.bias=0.0;d.hi=0;d.g=g;
+    if(kind==2 || kind==3 || kind==6 || kind==7 || kind==20 || kind==23 || kind==39) {
+        bool affine=kind==3 || kind==7;
+        bool five=kind==6 || kind==7;
+        uint pad=(affine?4:2)+(five?4:0);
+        uint b=addr+group*(16+pad);
+        if(kind==23) b=addr+136*(group/8);
+        if(kind==39) {
+            b=addr+17*group;
+            uint e=read8(b);
+            d.scale=uintBitsToFloat(e<2?(0x200000u<<e):((e-1)<<23));
+            d.lo=b+1;
+        } else {
+            d.scale=unpackHalf2x16(read16(b)).x;
+            if(affine) d.bias=-unpackHalf2x16(read16(b+2)).x;
+            d.lo=b+pad;
+            if(five) d.hi=read32(d.lo-4);
+            if(kind==23) {
+                uint upper=(read16(b+2)>>(2*g))&3;
+                d.scale*=float(int(nibble(b+4,g)+16*upper)-32);
+                d.lo=b+8+16*g;
+            }
+        }
+    } else if(kind==16 || kind==17 || kind==18 || kind==19 || kind==21 || kind==22) {
+        uint len=kind==16?66:kind==17?74:kind==18?98:kind==19?50:kind==21?110:82;
+        uint b=addr+len*(group/8);
+        d.scale=unpackHalf2x16(read16(b)).x;
+        d.lo=b+2+8*g;
+        if(kind==16 || kind==18) {
+            d.hi=read32(kind==16?d.lo+4:b+66+4*g);
+            d.scale*=(kind==16?0.125:0.25)*float(1+2*(d.hi>>28));
+        } else if(kind==19) {
+            d.lo=b+2+4*g;
+            d.hi=read16(b+34+2*g);
+            d.scale*=float(1+2*((d.hi>>12)&7));
+            d.bias=d.scale*((d.hi&32768)!=0?0.125:-0.125);
+        } else if(kind==21) {
+            d.hi=read8(b+66+g);
+            d.scale*=float(1+2*nibble(b+106,g));
+        } else {
+            if(kind==22) {
+                d.lo=b+2+4*g;
+                d.hi=read8(b+66+g);
+            }
+            uint scales=read8(b+(kind==17?66:74)+g);
+            d.scale*=0.125;
+            d.a=1+2*int(scales&15);
+            d.b=1+2*int(scales>>4);
+        }
+    } else if(kind==11 || kind==35) {
+        uint b=addr+(group/8)*(kind==11?110:66);
+        d.lo=b+32*(g/4)+(kind==11?32:0);
+        d.hi=b;
+        d.scale=unpackHalf2x16(read16(b+(kind==11?108:64))).x;
+        if(kind==11) {d.a=scale3(b,2*g);d.b=scale3(b,2*g+1);}
+    } else if(kind==41 || kind==42) {
+        uint n=kind==41?4:2;
+        uint b=addr+18*(group/n);
+        d.lo=b+2+(group%n)*(16/n);
+        d.scale=unpackHalf2x16(read16(b)).x;
+    } else if(kind==9 || kind==15) {
+        uint b=addr+(kind==9?36*group:292*(group/8));
+        d.lo=b+4+(kind==9?0:32*g);
+        d.scale=kind==9?unpackHalf2x16(read16(b)).x:uintBitsToFloat(read32(b));
+    } else if(kind==108) {
+        uint start=(addr>>2)+(group/16)*136;
+        d.scale=unpackHalf2x16(w[start+((group&15)>>1)])[group&1];
+        d.lo=start+8+(group&15);
+    } else if(kind==8) {
+        uint b=addr+34*group;
+        d.lo=b+2;
+        d.scale=unpackHalf2x16(read16(b)).x;
+    } else if(kind==114) {
+        uint start=(addr>>2)+(group/16)*105;
+        uint bank=(group&15)/4;
+        d.lo=start+9+(g&1)*32+bank;
+        d.hi=start+73+bank;
+        d.scale=unpackHalf2x16(w[start])[(group>>3)&1];
+        int pair=int(read16(4*start+4+2*(group&15)));
+        d.a=bitfieldExtract(pair,0,8);
+        d.b=bitfieldExtract(pair,8,8);
+    } else if(kind==12 || kind==13 || kind==112) {
+        uint b=addr+(group/8)*(kind==12?144:176);
+        if(kind==112) b=addr+(group/16)*288+16*((group>>3)&1);
+        vec2 f=unpackHalf2x16(read32(b));
+        uint m=b+4;
+        uint a=g<4?read8(m+g)&63:(read8(m+g+4)&15)|((read8(m+g-4)>>6)<<4);
+        uint z=g<4?read8(m+g+4)&63:(read8(m+g+4)>>4)|((read8(m+g)>>6)<<4);
+        d.scale=f.x*float(a);
+        d.bias=f.y*float(z);
+        d.lo=b+(kind==12?16:48)+32*(g/2);
+        if(kind==112) d.lo=(addr>>2)+(group/16)*72+8+32*((group>>3)&1)+g/2;
+        d.hi=b+16;
+    } else {
+        uint b=addr+210*(group/8);
+        d.lo=b+(g/4)*64+(g&1)*32;
+        d.hi=b+128+(g/4)*32;
+        d.scale=unpackHalf2x16(read16(b+208)).x;
+        int pair=int(read16(b+192+g*2));
+        d.a=bitfieldExtract(pair,0,8);
+        d.b=bitfieldExtract(pair,8,8);
+    }
+    return d;
+}
+int weights(Block d,uint k) {
+    if(kind==2 || kind==3 || kind==6 || kind==7 || kind==20 || kind==23 || kind==39) {
+        uint b=d.lo+4*(k&3);
+        uint raw=kind==39?read8(b)|(read8(b+1)<<8)|(read8(b+2)<<16)|(read8(b+3)<<24):read32(b);
+        uint x=(raw>>(k&4))&0x0f0f0f0fu;
+        if(kind==20 || kind==23 || kind==39) return int(lookup4(x,kind==39?STELLA_FP4:STELLA_NL));
+        if(kind==6 || kind==7) x|=expandBits(d.hi>>(4*k))<<4;
+        if(kind==2 || kind==6) x=(x+(kind==6?0x70707070u:0x78787878u))^0x80808080u;
+        return int(x);
+    }
+    if(kind==16 || kind==17 || kind==18 || kind==19 || kind==21 || kind==22) {
+        uint j=k/2;
+        if(kind==19) {
+            uint index=read8(d.lo+j)|(((d.hi>>(j*3))&7)<<8);
+            return int(s[STELLA_IQ1S+2*index+(k&1)]);
+        }
+        uint signs,mag;
+        if(kind==21) {
+            uint index=read8(d.lo+k)|(((d.hi>>k)&1)<<8);
+            mag=s[STELLA_IQ3S+index];
+            signs=read8(d.lo+72-4*d.g+j);
+        } else if(kind==22) {
+            uint index=read8(d.lo+j)|(((d.hi>>(2*j))&3)<<8);
+            mag=s[STELLA_IQ2S+2*index+(k&1)];
+            signs=read8(d.lo+32+j);
+        } else if(kind==17) {
+            uint flags=read16(d.lo+2*j);
+            mag=s[STELLA_IQ2XS+2*(flags&511)+(k&1)];
+            signs=tableByte(STELLA_SIGNS,flags>>9);
+        } else {
+            if(kind==16) mag=s[STELLA_IQ2XXS+2*read8(d.lo+j)+(k&1)];
+            else mag=s[STELLA_IQ3XXS+read8(d.lo+k)];
+            signs=tableByte(STELLA_SIGNS,(d.hi>>(7*j))&127);
+        }
+        return int(sign4(mag,signs>>(4*(k&1))));
+    }
+    if(kind==11 || kind==35) {
+        uint x=(read32(d.lo+4*k)>>((d.g&3)*2))&0x03030303u;
+        if(kind==11) x|=((read32(d.hi+4*k)>>d.g)&0x01010101u)<<2;
+        return int((x+(kind==11?0x7c7c7c7cu:0x7f7f7f7fu))^0x80808080u);
+    }
+    if(kind==41 || kind==42) {
+        uint x;
+        if(kind==41) x=expandBits(read8(d.lo+k/2)>>(4*(k&1)))*2;
+        else {
+            uint a=read8(d.lo+k);
+            x=(a&3)|((a&12)<<6)|((a&48)<<12)|((a&192)<<18);
+        }
+        return int((x+0x7f7f7f7fu)^0x80808080u);
+    }
+    if(kind==9 || kind==15) return int(read32(d.lo+4*k));
+    if(kind==108) return int(w[d.lo+16*k]);
+    if(kind==112) return int((w[d.lo+4*k]>>((d.g&1)*4))&0x0f0f0f0fu);
+    if(kind==114) {
+        uint low=(w[d.lo+4*k]>>((d.g&2)*2))&0x0f0f0f0fu;
+        uint high=((w[d.hi+4*k]>>((d.g&3)*2))&0x03030303u)<<4;
+        return int(((low|high)+0x60606060u)^0x80808080u);
+    }
+    uint v=read32(d.lo+4*k);
+    if(kind==8) return int(v);
+    if(kind==12 || kind==13) {
+        uint q=(v>>((d.g&1)*4))&0x0f0f0f0fu;
+        if(kind==13) q|=((read32(d.hi+4*k)>>d.g)&0x01010101u)<<4;
+        return int(q);
+    }
+    uint low=(v>>((d.g&2)*2))&0x0f0f0f0fu;
+    uint high=((read32(d.hi+4*k)>>((d.g&3)*2))&0x03030303u)<<4;
+    return int(((low|high)+0x60606060u)^0x80808080u);
+}
+void embedding() {
+    uint v=AT;
+    if(v>=p.cols/4) return;
+    uint t=s[1+TOKEN]-p.aux;
+    if(t>=p.rows) return;
+    Block d=decode(p.base+t*p.stride,v/8);
+    int q=weights(d,v&7);
+    float a=d.scale*float((v&4)==0?d.a:d.b);
+    for(int i=0;i<4;i++) putf(p.dst+TOKEN*p.cols+v*4+i,p.embedScale*(a*float(bitfieldExtract(q,i*8,8))-d.bias));
+}
+
+#ifdef PORTABLE
+shared float scratchLane[64],scratchSet[8];
+shared uint pairs[64];
+shared float stripes[16*64];
+float reduceGroup(float v,bool takeMax) {
+    scratchLane[T]=v;
+    barrier();
+    if(T<8) {
+        float tmp=scratchLane[T];
+        for(uint j=1;j<8;j++) {
+            float u=scratchLane[T+j*8];
+            tmp=takeMax?max(tmp,u):tmp+u;
+        }
+        scratchSet[T]=tmp;
+    }
+    barrier();
+    float result=scratchSet[0];
+    for(uint j=1;j<8;j++) result=takeMax?max(result,scratchSet[j]):result+scratchSet[j];
+    barrier();
+    return result;
+}
+float reduceSum(float v) {return reduceGroup(v,false);}
+float reduceMax(float v) {return reduceGroup(v,true);}
+float sumStripe(uint token) {
+    uint base=token*64+(T&~15u);
+    float value=0;
+    for(uint i=0;i<16;i++) value+=stripes[base+i];
+    return value;
+}
+#else
+shared float partial[4];
+float reduceSum(float v) {
+    float z=subgroupAdd(v);
+    if(LANE==0) partial[gl_SubgroupID]=z;
+    barrier();
+    float result=subgroupAdd(LANE<4?partial[LANE]:0.0);
+    barrier();
+    return result;
+}
+float reduceMax(float v) {
+    float z=subgroupMax(v);
+    if(LANE==0) partial[gl_SubgroupID]=z;
+    barrier();
+    float result=subgroupMax(LANE<4?partial[LANE]:-3.4e38);
+    barrier();
+    return result;
+}
+#endif
+// RMSNorm, optionally folding an unfused residual into the next block.
+void norm() {
+    uint inputBase=p.src+TOKEN*p.cols;
+    float sum=0;
+    for(uint j=T;j<p.cols;j+=64) {
+        float x=getf(inputBase+j);
+        if(p.aux!=0) {
+            x+=getf(p.aux+TOKEN*p.cols+j);
+            putf(inputBase+j,x);
+        }
+        sum+=x*x;
+    }
+    float f=inversesqrt(reduceSum(sum)/float(p.cols)+p.epsilon);
+    for(uint j=T;j<p.cols;j+=64) {
+        putf(p.dst+TOKEN*p.cols+j,getf(inputBase+j)*f*uintBitsToFloat(w[p.base+j]));
+    }
+}
+// Quantize once for all consumers (Q/K/V and gate/up). The second input
+// optionally fuses the SwiGLU nonlinearity with quantization.
+float activation(uint j) {
+    float x=getf(p.src+j);
+    if(p.extra!=0) x/=1.0+exp(-getf(p.extra+j));
+    if(p.aux!=0) {
+        if(gelu!=0) x=0.5*x*(1.0+tanh(0.7978845608*x*(1.0+0.044715*x*x)));
+        else x=x/(1.0+exp(-x));
+        x*=getf(p.aux+j);
+    }
+    return x;
+}
+void quantize() {
+    uint g=ROW;
+#ifdef PORTABLE
+    bool valid=g<p.cols/32;
+    uint j=TOKEN*p.cols+32*(valid?g:0)+2*LANE;
+    vec2 v=vec2(activation(j),activation(j+1));
+    scratchLane[T]=max(abs(v.x),abs(v.y));
+    barrier();
+    if(LANE==0) {
+        float peak=0;
+        for(uint i=0;i<16;i++) peak=max(peak,scratchLane[T+i]);
+        scratchSet[T/16]=peak;
+    }
+    barrier();
+    float peak=scratchSet[T/16];
+    ivec2 q=ivec2(roundEven(v*(peak>1e-30?127.0/peak:0.0)));
+    pairs[T]=(uint(q.x)&255)|((uint(q.y)&255)<<8);
+    scratchLane[T]=float(q.x+q.y);
+    barrier();
+    if(!valid) return;
+    uint dest=p.dst+(TOKEN*(p.cols/32)+g)*10;
+    if((LANE&1)==0) s[dest+LANE/2]=pairs[T]|(pairs[T+1]<<16);
+    if(LANE==0) {
+        float total=0;
+        for(uint i=0;i<16;i++) total+=scratchLane[T+i];
+        putf(dest+8,peak/127.0);
+        putf(dest+9,total);
+    }
+#else
+    if(g>=p.cols/32) return;
+    uint j=TOKEN*p.cols+32*g+2*LANE;
+    vec2 v=vec2(activation(j),activation(j+1));
+    float peak=subgroupMax(max(abs(v.x),abs(v.y)));
+    ivec2 q=ivec2(roundEven(v*(peak>1e-30?127.0/peak:0.0)));
+    int total=subgroupAdd(q.x+q.y);
+    uint pair=(uint(q.x)&255)|((uint(q.y)&255)<<8);
+    uint other=subgroupShuffle(pair,LANE^1);
+    uint dest=p.dst+(TOKEN*(p.cols/32)+g)*10;
+    if((LANE&1)==0) s[dest+LANE/2]=pair|(other<<16);
+    if(LANE==0) {
+        putf(dest+8,peak/127.0);
+        putf(dest+9,float(total));
+    }
+#endif
+}
+float projected(float value,uint row) {
+    if(p.extra>0) value+=uintBitsToFloat(w[p.extra-1+row]);
+    if(p.logitCap>0.0) value=p.logitCap*tanh(value/p.logitCap);
+    return value;
+}
+void linear() {
+    uint row=ROW;
+#ifdef PORTABLE
+    row=min(row,p.rows-1);
+#else
+    if(row>=p.rows) return;
+#endif
+    uint token0=TOKEN*tile,groups=p.cols/32;
+    float acc[16];
+    for(uint t=0;t<tile;t++) acc[t]=0;
+    for(uint g=LANE;g<groups;g+=16) {
+        Block d=decode(p.base+p.stride*row,g);
+        int a[8];
+        for(uint k=0;k<8;k++) a[k]=weights(d,k);
+        for(uint t=0;t<tile;t++) {
+            uint id=min(token0+t,p.batch-1);
+            uint src=p.src+(id*groups+g)*10;
+            int lo=0,hi=0;
+            for(uint k=0;k<4;k++) {
+                lo+=sdot(a[k],int(s[src+k]),0);
+                hi+=sdot(a[k+4],int(s[src+k+4]),0);
+            }
+            float z=float(lo*d.a+hi*d.b);
+            float scale=getf(src+8);
+            if(kind==3 || kind==7 || kind==12 || kind==13 || kind==112 || kind==19) z=z*d.scale-d.bias*getf(src+9);
+            else scale*=d.scale;
+            acc[t]+=z*scale;
+        }
+    }
+#ifdef PORTABLE
+    for(uint t=0;t<tile;t++) stripes[t*64+T]=acc[t];
+    barrier();
+    if(ROW<p.rows && LANE<tile && token0+LANE<p.batch)
+        putf(p.dst+(token0+LANE)*p.rows+row,projected(sumStripe(LANE),row));
+#else
+    for(uint t=0;t<tile;t++) {
+        float y=subgroupAdd(acc[t]);
+        if(LANE==0 && token0+t<p.batch) putf(p.dst+(token0+t)*p.rows+row,projected(y,row));
+    }
+#endif
+}
+// A workgroup rotates one query or key. Every lane participates in RMS
+// even on narrow heads. On 256-wide heads each lane handles two pairs.
+// Pair the rotated prefix and the untouched tail independently.
+uint firstOf(uint i) {return adjacent!=0?2*i:(i<rotDim/2?i:i+rotDim/2);}
+uint secondOf(uint i) {return adjacent!=0?2*i+1:i+(i<rotDim/2?rotDim:headDim)/2;}
+void rotate() {
+    uint h=gl_WorkGroupID.x;
+    bool key=h>=p.heads;
+    uint head=key?h-p.heads:h;
+    uint index=(TOKEN*(key?p.kvHeads:p.heads)+head)*headDim;
+    uint src=(key?p.aux:p.src)+index;
+    uint normBase=key?p.extra:p.base;
+    float f=1.0;
+    if(normBase>0) {
+        float total=0;
+        for(uint i=T;i<headDim/2;i+=64) {
+            vec2 v=vec2(getf(src+firstOf(i)),getf(src+secondOf(i)));
+            total+=dot(v,v);
+        }
+        f=inversesqrt(reduceSum(total)/float(headDim)+p.epsilon);
+    }
+    uint pos=s[0]+TOKEN;
+    for(uint i=T;i<headDim/2;i+=64) {
+        uint lo=firstOf(i),hi=secondOf(i);
+        vec2 v=vec2(getf(src+lo),getf(src+hi));
+        if(normBase>0) v*=f*vec2(uintBitsToFloat(w[normBase-1+lo]),uintBitsToFloat(w[normBase-1+hi]));
+        vec2 y=v;
+        if(i<rotDim/2) {
+            float angle=float(pos)*getf((p.window>0?160:32)+i);
+            float cs=cos(angle),sn=sin(angle);
+            y=vec2(v.x*cs-v.y*sn,v.y*cs+v.x*sn);
+        }
+        if(key) {
+            uint to=(pos*p.kvHeads+head)*headDim+i;
+            kv[to]=packHalf2x16(y);
+            uint value=p.stride+index+i;
+            kv[to+headDim/2]=packHalf2x16(vec2(getf(value),getf(value+headDim/2)));
+        } else {
+            putf(src+lo,y.x);
+            putf(src+hi,y.y);
+        }
+    }
+}
+float attentionScore(float v) {
+    v*=p.scoreScale;
+    if(p.scoreCap>0.0) v=p.scoreCap*tanh(v/p.scoreCap);
+    return v;
+}
+void scores() {
+    uint pos=ROW,head=gl_WorkGroupID.z;
+    uint token=TOKEN*tile,limit=min(token+tile,p.batch);
+#ifdef PORTABLE
+    pos=min(pos,s[0]+limit-1);
+#else
+    if(pos>=s[0]+limit) return;
+#endif
+    uint h=head/(p.heads/p.kvHeads);
+    uint key=(pos*p.kvHeads+h)*headDim;
+    vec2 keys[8];
+    for(uint i=0;i<headDim/32;i++) keys[i]=unpackHalf2x16(kv[key+LANE+16*i]);
+    // Reuse keys across neighboring queries. Mask each query individually
+    // so padding or an in-batch future token cannot affect the result.
+    for(uint t=token;t<limit;t++) {
+#ifndef PORTABLE
+        if(pos>s[0]+t) continue;
+#endif
+        uint q=p.src+(t*p.heads+head)*headDim;
+        float total=0;
+        for(uint i=0;i<headDim/32;i++) {
+            uint j=LANE+16*i;
+            total+=dot(keys[i],vec2(getf(q+firstOf(j)),getf(q+secondOf(j))));
+        }
+#ifdef PORTABLE
+        stripes[(t-token)*64+T]=total;
+#else
+        total=subgroupAdd(total);
+        if(LANE==0) putf(p.dst+(t*p.heads+head)*p.capacity+pos,attentionScore(total));
+#endif
+    }
+#ifdef PORTABLE
+    barrier();
+    if(token+LANE<limit && ROW<=s[0]+token+LANE)
+        putf(p.dst+((token+LANE)*p.heads+head)*p.capacity+ROW,attentionScore(sumStripe(LANE)));
+#endif
+}
+// Softmax over the inclusive causal range only.
+void softmax() {
+    uint start=p.src+(TOKEN*p.heads+gl_WorkGroupID.x)*p.capacity;
+    uint end=s[0]+TOKEN;
+    uint first=p.window>0 && end>=p.window?end+1-p.window:0;
+    float peak=-3.4e38,total=0;
+    for(uint j=first+T;j<=end;j+=64) peak=max(peak,getf(start+j));
+    peak=reduceMax(peak);
+    for(uint j=first+T;j<=end;j+=64) {
+        float x=exp(getf(start+j)-peak);
+        putf(start+j,x);
+        total+=x;
+    }
+    total=reduceSum(total);
+    for(uint j=first+T;j<=end;j+=64) putf(start+j,getf(start+j)/total);
+}
+// Split a long history into independent contiguous ranges. For widths
+// over 128 use two workgroups per head to bound register pressure.
+void weightedValues() {
+    uint tiles=(headDim+127)/128;
+    uint head=gl_WorkGroupID.x/tiles;
+    uint lane=(gl_WorkGroupID.x%tiles)*64+T;
+    if(lane>=headDim/2) return;
+    uint token=TOKEN*tile;
+    uint h=head/(p.heads/p.kvHeads);
+    uint base=h*headDim+headDim/2+lane;
+    uint first=s[0]+token;
+    uint last=s[0]+min(token+tile,p.batch);
+    uint part=gl_WorkGroupID.z,width=(last+p.stride-1)/p.stride;
+    uint begin=part*width,end=min(begin+width,last);
+    if(p.window>0 && first>=p.window) begin=max(begin,first+1-p.window);
+    vec2 total[16];
+    for(uint t=0;t<tile;t++) total[t]=vec2(0.0);
+    for(uint j=begin;j<end;j++) {
+        vec2 val=unpackHalf2x16(kv[base+j*p.kvHeads*headDim]);
+        for(uint t=0;t<tile;t++) {
+            if(first+t>=last || j>first+t || (p.window>0 && first+t>=j+p.window)) continue;
+            uint start=p.src+((token+t)*p.heads+head)*p.capacity;
+            total[t]+=val*getf(start+j);
+        }
+    }
+    for(uint t=0;t<tile;t++) {
+        if(first+t>=last) break;
+        uint at=p.dst+(((token+t)*p.heads+head)*p.stride+part)*headDim+lane;
+        putf(at,total[t].x);putf(at+headDim/2,total[t].y);
+    }
+}
+void mergeValues() {
+    uint tiles=(headDim+127)/128;
+    uint slot=TOKEN*p.heads+gl_WorkGroupID.x/tiles;
+    uint lane=(gl_WorkGroupID.x%tiles)*64+T;
+    if(lane>=headDim/2) return;
+    uint src=p.src+slot*p.stride*headDim+lane;
+    vec2 v=vec2(0);
+    for(uint i=0;i<p.stride;i++)
+        v+=vec2(getf(src+headDim*i),getf(src+headDim*i+headDim/2));
+    uint at=p.dst+slot*headDim+lane;
+    putf(at,v.x);putf(at+headDim/2,v.y);
+}
+// Dense Qwen3.5. The per-layer cache contains a transposed FP32 matrix
+// followed by raw convolution history, both in the CPU layout. No token
+// can read the previous conversation when its new batch starts at zero.
+void convolve() {
+    uint c=AT;
+    if(c>=p.cols) return;
+    uint width=p.stride;
+    uint history=p.extra+c*(width-1);
+    uint kernel=p.base+c*width;
+    float prior[15];
+    for(uint i=0;i<width-1;i++) prior[i]=s[0]==0?0.0:uintBitsToFloat(kv[history+i]);
+    for(uint t=0;t<p.batch;t++) {
+        uint at=p.src+t*p.cols+c;
+        float x=getf(at);
+        float v=0;
+        for(uint i=0;i<width-1;i++) v+=prior[i]*uintBitsToFloat(w[kernel+i]);
+        v+=x*uintBitsToFloat(w[kernel+width-1]);
+        for(uint i=1;i<width-1;i++) prior[i-1]=prior[i];
+        prior[width-2]=x;
+        putf(at,v/(1.0+exp(-v)));
+    }
+    for(uint i=0;i<width-1;i++) kv[history+i]=floatBitsToUint(prior[i]);
+}
+void unitQK() {
+    uint h=gl_WorkGroupID.x;
+    uint at=p.src+TOKEN*p.cols+h*128+T;
+    vec2 v=vec2(getf(at),getf(at+64));
+    float f=inversesqrt(reduceSum(dot(v,v))+p.epsilon);
+    if(h<p.rows) f*=inversesqrt(128.0);
+    putf(at,v.x*f);putf(at+64,v.y*f);
+}
+void rates() {
+    uint i=AT;
+    if(i>=p.cols*p.batch) return;
+    uint h=i%p.cols;
+    float a=getf(p.src+i)+uintBitsToFloat(w[p.base+h]);
+    float b=getf(p.aux+i);
+    float soft=max(a,0.0)+log(1.0+exp(-abs(a)));
+    putf(p.src+i,exp(uintBitsToFloat(w[p.extra+h])*soft));
+    putf(p.aux+i,1.0/(1.0+exp(-b)));
+}
+float rowSum(float x) {
+#ifdef PORTABLE
+    stripes[T]=x;
+    barrier();
+    float y=sumStripe(0);
+    barrier();
+    return y;
+#else
+    return subgroupAdd(x);
+#endif
+}
+void gatedDelta() {
+    // Four output channels in parallel. Each logical 16-lane set owns a
+    // state row and processes its input sequence in causal order.
+    uint c=ROW,h=c/128;
+    uint index=c*128+LANE;
+    float state[8];
+    for(uint i=0;i<8;i++) state[i]=s[0]==0?0.0:uintBitsToFloat(kv[index+i*16]);
+    for(uint t=0;t<p.batch;t++) {
+        uint m=p.src+t*p.cols;
+        uint q=m+(h%p.rows)*128+LANE;
+        uint k=q+p.rows*128;
+        float v=getf(m+2*p.rows*128+c);
+        float decay=getf(p.aux+t*p.stride+h),rate=getf(p.extra+t*p.stride+h);
+        float pred=0;
+        for(uint i=0;i<8;i++) pred+=state[i]*getf(k+16*i);
+        float change=rate*(v-decay*rowSum(pred));
+        float value=0;
+        for(uint i=0;i<8;i++) {
+            state[i]=decay*state[i]+change*getf(k+16*i);
+            value+=state[i]*getf(q+16*i);
+        }
+        float z=rowSum(value);
+        if(LANE==0) putf(p.dst+t*p.stride*128+c,z);
+    }
+    for(uint i=0;i<8;i++) kv[index+i*16]=floatBitsToUint(state[i]);
+}
+void gatedNorm() {
+    uint at=(TOKEN*p.cols+gl_WorkGroupID.x)*128+T;
+    vec2 y=vec2(getf(p.src+at),getf(p.src+at+64));
+    float f=inversesqrt(reduceSum(dot(y,y))/128.0+p.epsilon);
+    vec2 z=vec2(getf(p.aux+at),getf(p.aux+at+64));
+    y*=f*vec2(uintBitsToFloat(w[p.base+T]),uintBitsToFloat(w[p.base+T+64]));
+    y*=z/(1.0+exp(-z));
+    putf(p.src+at,y.x);putf(p.src+at+64,y.y);
+}
+void splitQ() {
+    if(AT>=p.cols) return;
+    uint j=TOKEN*p.cols+AT;
+    uint src=p.src+(j/headDim)*2*headDim+(j%headDim);
+    putf(p.dst+j,getf(src));
+    putf(p.aux+j,getf(src+headDim));
+}
+void main() {
+    if(op==0) embedding();
+    if(op==1) norm();
+    if(op==2) quantize();
+    if(op==3) linear();
+    if(op==4) rotate();
+    if(op==5) scores();
+    if(op==6) softmax();
+    if(op==7) weightedValues();
+    if(op==8) mergeValues();
+    if(op==9) convolve();
+    if(op==10) unitQK();
+    if(op==11) rates();
+    if(op==12) gatedDelta();
+    if(op==13) gatedNorm();
+    if(op==14) splitQ();
+}
