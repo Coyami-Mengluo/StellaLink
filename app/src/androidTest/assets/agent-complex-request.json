@@ -1,0 +1,231 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "cache_control": {
+        "type": "ephemeral",
+        "ttl": "5m"
+      },
+      "x-client-extension": "NEVER_IN_PROMPT_EXTENSION",
+      "function": {
+        "name": "mcp.weather/lookup:current.v1",
+        "description": "Read current weather for a city. Use this tool for the user request; other tools are unrelated.",
+        "strict": true,
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "parameters": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "title": "WeatherRequest",
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            },
+            "options": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Options"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "city"
+          ],
+          "additionalProperties": false,
+          "$defs": {
+            "Options": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "level11": {
+                      "type": "object",
+                      "properties": {
+                        "level10": {
+                          "type": "object",
+                          "properties": {
+                            "level9": {
+                              "type": "object",
+                              "properties": {
+                                "level8": {
+                                  "type": "object",
+                                  "properties": {
+                                    "level7": {
+                                      "type": "object",
+                                      "properties": {
+                                        "level6": {
+                                          "type": "object",
+                                          "properties": {
+                                            "level5": {
+                                              "type": "object",
+                                              "properties": {
+                                                "level4": {
+                                                  "type": "object",
+                                                  "properties": {
+                                                    "level3": {
+                                                      "type": "object",
+                                                      "properties": {
+                                                        "level2": {
+                                                          "type": "object",
+                                                          "properties": {
+                                                            "level1": {
+                                                              "type": "object",
+                                                              "properties": {
+                                                                "level0": {
+                                                                  "type": "string",
+                                                                  "enum": [
+                                                                    "compact",
+                                                                    "detailed"
+                                                                  ]
+                                                                }
+                                                              },
+                                                              "additionalProperties": false
+                                                            }
+                                                          },
+                                                          "additionalProperties": false
+                                                        }
+                                                      },
+                                                      "additionalProperties": false
+                                                    }
+                                                  },
+                                                  "additionalProperties": false
+                                                }
+                                              },
+                                              "additionalProperties": false
+                                            }
+                                          },
+                                          "additionalProperties": false
+                                        }
+                                      },
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "labels": {
+                      "type": "array",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "integer"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "additionalProperties": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              ]
+            },
+            "RemoteDocumentation": {
+              "$ref": "https://example.invalid/never-fetch-this-schema.json"
+            },
+            "BooleanSchema": true
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "function": {
+        "name": "workspace.list_files",
+        "description": "Unrelated fixture tool. Do not use for weather.",
+        "strict": true,
+        "x-client": {
+          "mode": "fixture"
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "function": {
+        "name": "browser:read/page",
+        "description": "Unrelated fixture tool. Do not use for weather.",
+        "strict": true,
+        "x-client": {
+          "mode": "fixture"
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": true
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "tool_choice": "required",
+  "parallel_tool_calls": false,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Call mcp.weather/lookup:current.v1 for Paris with only the city argument. Then report its temperature and observation code. Do not guess."
+    }
+  ],
+  "temperature": 0,
+  "max_tokens": 256
+}

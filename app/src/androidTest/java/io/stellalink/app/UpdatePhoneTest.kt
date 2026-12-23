@@ -34,6 +34,11 @@ class UpdatePhoneTest {
     }
 
     @Test fun stableVersionsAndExactAsset() {
+        val patch=ReleaseInfo("0.7.1",8,4096,"a".repeat(64),"Agent schema compatibility")
+        assertTrue(patch.newerThan("0.7.0",7))
+        assertTrue(patch.copy(code=0).newerThan("0.7.0",7)) // GitHub release metadata has no versionCode.
+        assertFalse(patch.newerThan("0.7.1",8))
+        assertFalse(patch.copy(code=6).newerThan("0.7.0",7))
         assertEquals(future,ReleaseInfo.fromManifest(future.manifest()))
         val api=ReleaseInfo.fromGitHub(release().toString())
         assertEquals(future.copy(code=0),api)

@@ -4,6 +4,17 @@
 
 ## 复测
 
+### 0.7.1 Agent 兼容性修订（2026-12-23）
+
+在独立 `io.stellalink.app.tooltest` 包中验证，未覆盖正式应用或改动已有 GGUF：
+
+- JSON/工具协议及 Qwen3 0.6B、Qwen3.5 0.8B 的 Agent 闭环首轮 **18/18 通过**。新增代表性复杂请求含 3 个工具、34 层 JSON、anyOf/oneOf/$defs、additionalProperties、strict:true、cache_control 和命名空间函数名；JSON 与 SSE 均完成工具调用、回传结果、自然语言回答。
+- 真实 OpenAI Python SDK（3.76.1）经不同局域网 IP、TLS 证书校验运行复杂请求，JSON/SSE 两轮各通过；手机确认共 4 个请求并在测试后关闭监听。没有使用 ADB 转发或关闭证书验证。合成夹具不代表 OpenCode/LangChain 所有版本的完整兼容测试。
+- 官方 Qwen4 `encoding_qwen4.py` 生成黄金夹具，核对独立 tool 角色、调用排序、紧凑 think 块、多调用无分隔、用户字面控制标记隔离；加既有工具和 0.7.0 → 0.7.1 更新检测，共 **14/14 通过**。黄金夹具记录官方编码器 SHA-256，生产格式化不依赖在线下载。
+- 本记录只证明 Qwen4 **模板与解析**，不是 qwen4exp 引擎/大模型端到端验证。后端整合与 Qwen4 真模型 OpenAI 闭环须另行记录；不能把生成 XML 或通过索引检查算作完成工具调用。
+
+v0.7.0 的原 APK、更新清单、摘要、源码 ZIP、tag bundle 和公开发行说明已在本地 `dist/archive-v0.7.0-code7/` 留档；公开 v0.7.0 不修改。0.7.1 使用 versionCode 8，发布和正式覆盖安装应在合并后的整体验证完成后进行。
+
 以下命令用于独立的调试测试设备。已经安装正式签名包的手机不能直接覆盖安装其他密钥的调试包。请保留原应用，并使用签名匹配的测试构建或另一台测试设备。
 
 ```powershell

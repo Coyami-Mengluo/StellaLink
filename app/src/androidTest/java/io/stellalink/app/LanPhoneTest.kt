@@ -36,6 +36,7 @@ class LanPhoneTest {
     private val runner=InstrumentationRegistry.getInstrumentation()
     private val app=runner.targetContext.applicationContext as Application
     private val small="Qwen3-0.6B-Q8_0.gguf"
+    private val qwen4="Qwen4-35B-A3B-UD-IQ1_M.gguf"
     private val question="中国的首都是哪里？"
     private fun waitFor(ms:Long=45000,check:()->Boolean) {
         val end=SystemClock.elapsedRealtime()+ms
@@ -94,7 +95,7 @@ class LanPhoneTest {
         if(!app.packageName.endsWith(".tooltest") || InstrumentationRegistry.getArguments().getString("tool_fixture")!="yes") return null
         val name=if(deep) "DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf" else filename
         require(name in listOf(small,"Qwen3-4B-Q4_K_M.gguf","Qwen3-30B-A3B-Q4_K_M.gguf",
-            "Qwen3.5-0.8B-BF16.gguf","DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf"))
+            "Qwen3.5-0.8B-BF16.gguf",qwen4,"DeepSeek-V4.1-Flash-1214-UD-IQ1_S.gguf"))
         val source=File("/sdcard/Download/StellaLink",name)
         if(!source.isFile) return null
         return ParcelFileDescriptor.open(source,ParcelFileDescriptor.MODE_READ_ONLY).use {
@@ -363,12 +364,13 @@ class LanPhoneTest {
         verifyStream(c,c.chat(question,true))
     }
 
-    private fun agentCycle(c:Client,stream:Boolean,choice:Any) {
+    private fun agentCycle(c:Client,stream:Boolean,choice:Any,complex:Boolean=false) {
         val schema=JSONObject("""{"type":"object","properties":{"city":{"type":"string","description":"City name in English"}},"required":["city"]}""")
-        val tools=JSONArray().put(JSONObject().put("type","function").put("function",JSONObject()
+        val tools=if(complex) complexAgentRequest().getJSONArray("tools") else JSONArray().put(JSONObject().put("type","function").put("function",JSONObject()
             .put("name","lookup_weather").put("description","Read the current measured weather and observation code for a city.")
             .put("parameters",schema)))
-        val body=c.chat("Call lookup_weather for Paris. Then report its temperature and observation code. Do not guess the current weather.",stream)
+        val expected=tools.getJSONObject(0).getJSONObject("function").getString("name")
+        val body=c.chat("Call $expected for Paris with only the city argument. Then report its temperature and observation code. Do not guess the current weather.",stream)
             .put("max_tokens",256).put("tools",tools).put("tool_choice",choice)
         fun read(body:JSONObject):Pair<JSONObject,String> {
             Log.i("StellaLinkTest","Tool request stream=$stream messages="+body.getJSONArray("messages").length())
@@ -416,8 +418,12 @@ class LanPhoneTest {
         assertTrue(call.getString("id").startsWith("call_"))
         assertEquals("function",call.getString("type"))
         val function=call.getJSONObject("function")
-        assertEquals("lookup_weather",function.getString("name"))
+        assertEquals(expected,function.getString("name"))
         assertEquals("paris",JSONObject(function.getString("arguments")).getString("city").lowercase())
+        if(complex) {
+            call.put("cache_control",JSONObject().put("type","ephemeral"))
+            function.put("x-client",JSONObject().put("source","agent-fixture"))
+        }
         body.getJSONArray("messages").put(assistant).put(JSONObject().put("role","tool")
             .put("tool_call_id",call.getString("id"))
             .put("content","""{"city":"Paris","temperature_c":29,"observation_code":"ZX-731"}"""))
@@ -436,6 +442,10 @@ class LanPhoneTest {
     }
     @Test fun qwen35AgentNonStreaming()=host(filename="Qwen3.5-0.8B-BF16.gguf") {_,c->agentCycle(c,false,"required")}
     @Test fun qwen35AgentStreaming()=host(filename="Qwen3.5-0.8B-BF16.gguf") {_,c->agentCycle(c,true,"required")}
+    @Test fun complexAgentNonStreaming()=host {_,c->agentCycle(c,false,"required",complex=true)}
+    @Test fun complexAgentStreaming()=host {_,c->agentCycle(c,true,"required",complex=true)}
+    @Test fun qwen4AgentNonStreaming()=host(filename=qwen4) {_,c->agentCycle(c,false,"required")}
+    @Test fun qwen4AgentStreaming()=host(filename=qwen4) {_,c->agentCycle(c,true,"required")}
     @Test fun deepSeekAgentNonStreaming()=host(deep=true) {_,c->agentCycle(c,false,"required")}
     @Test fun deepSeekAgentStreaming()=host(deep=true) {_,c->agentCycle(c,true,"required")}
 
@@ -458,14 +468,15 @@ class LanPhoneTest {
     /** Four Chat Completions requests from a real OpenAI SDK client: two full cycles. */
     @Test fun pairedAgentClient() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("paired_agent")=="yes")
-        host {studio,client->
+        val useQwen4=InstrumentationRegistry.getArguments().getString("agent_qwen4")=="yes"
+        host(filename=if(useQwen4) qwen4 else small) {studio,client->
             val ticket=JSONObject().put("url",client.endpoint.toString()).put("key",client.token)
                 .put("model",client.model).put("sha256",studio.lan.state.value.fingerprint)
                 .put("certificate",requireNotNull(studio.lan.pem()))
             runner.sendStatus(81,Bundle().apply {
                 putString("ephemeral",Base64.encodeToString(ticket.toString().toByteArray(),Base64.NO_WRAP))
             })
-            waitFor(120000){studio.lan.state.value.external && studio.lan.state.value.completed==4}
+            waitFor(if(useQwen4) 900000 else 240000){studio.lan.state.value.external && studio.lan.state.value.completed==4}
         }
     }
 }

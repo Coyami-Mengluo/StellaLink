@@ -10,8 +10,9 @@ internal data class ApiToolCall(val id:String,val name:String,val arguments:Stri
     fun json()=JSONObject().put("id",id).put("type","function")
         .put("function",JSONObject().put("name",name).put("arguments",arguments))
 }
-internal enum class ToolFormat { QWEN, QWEN35, DEEP, LLAMA, GENERIC }
+internal enum class ToolFormat { QWEN, QWEN35, QWEN4, DEEP, LLAMA, GENERIC }
 internal fun Model.toolFormat()=when {
+    archCode==12 -> ToolFormat.QWEN4
     chatKind==ChatKind.DEEP -> ToolFormat.DEEP
     archCode in listOf(10,11) -> ToolFormat.QWEN35
     chatKind==ChatKind.LLAMA3 -> ToolFormat.LLAMA
@@ -19,7 +20,8 @@ internal fun Model.toolFormat()=when {
     else -> ToolFormat.GENERIC
 }
 internal const val MAX_TOOL_CHARS=65536
-private val functionName=Regex("[A-Za-z0-9_-]{1,64}")
+private const val FUNCTION_NAME_PATTERN="[A-Za-z0-9_./:-]{1,128}"
+private val functionName=Regex(FUNCTION_NAME_PATTERN)
 internal fun JSONObject.only(vararg allowed:String) {
     keys().forEach {if(it !in allowed) invalid("不支持字段 $it。")}
 }
@@ -33,15 +35,14 @@ internal fun parseHistoryCalls(message:JSONObject,ids:MutableSet<String>):List<A
     if(a.length() !in 1..64) invalid("tool_calls 需要 1 到 64 项。")
     return List(a.length()) {i->
         val c=a.optJSONObject(i) ?: invalid("tool_calls 项必须为对象。")
-        c.only("id","type","function")
+        // Read the supported fields only. Agent cache/trace annotations are inert.
         val id=c.opt("id") as? String ?: invalid("tool_calls 需要 id。")
         if(id.length !in 1..128 || id.any{it.isWhitespace() || it.isISOControl()} || !ids.add(id))
             invalid("tool_calls id 无效或重复。")
         if(c.opt("type")!="function") invalid("tool_calls 仅支持 type=function。")
         val f=c.optJSONObject("function") ?: invalid("需要 function 对象。")
-        f.only("name","arguments")
         val name=f.opt("name") as? String ?: invalid("函数需要 name。")
-        if(!functionName.matches(name)) invalid("函数名必须为 1 到 64 位字母、数字、下划线或连字符。")
+        if(!functionName.matches(name)) invalid("函数名必须为 1 到 128 位 ASCII 字母、数字或 _ . / : -。")
         val args=f.opt("arguments") as? String ?: invalid("arguments 必须为 JSON 对象字符串。")
         argumentObject(args)
         ApiToolCall(id,name,args)
@@ -72,19 +73,21 @@ internal data class ToolPolicy(val definitions:List<JSONObject>,val choice:Strin
                 val names=HashSet<String>()
                 List(a.length()) {i->
                     val t=a.optJSONObject(i) ?: invalid("tools 项必须为对象。")
-                    t.only("type","function")
+                    // Unknown nested extensions (e.g. cache_control) are discarded,
+                    // not injected into prompts and never used to enable capabilities.
                     if(t.opt("type")!="function") invalid("tools 仅支持 type=function，不支持内置或远程工具。")
                     val f=t.optJSONObject("function") ?: invalid("工具需要 function 对象。")
-                    f.only("name","description","parameters","strict")
                     val name=f.opt("name") as? String ?: invalid("工具需要函数名。")
                     if(!functionName.matches(name) || !names.add(name)) invalid("函数名无效或重复。")
                     if(!f.isNull("description") && (f.opt("description") !is String || f.getString("description").length>8192))
                         invalid("description 必须为不超过 8192 字符的字符串。")
-                    if(!f.isNull("strict") && f.opt("strict")!=false) invalid("尚不支持 strict=true 的约束解码，请省略或设为 false。")
+                    if(!f.isNull("strict") && f.opt("strict") !is Boolean) invalid("strict 必须为布尔值。")
+                    // Accept strict=true for SDK interoperability, but strip it: this
+                    // backend uses ordinary prompt-based tools, not constrained decoding.
                     val schema=if(f.isNull("parameters")) JSONObject().put("type","object").put("properties",JSONObject())
                         else f.optJSONObject("parameters") ?: invalid("parameters 必须为 JSON Schema 对象。")
-                    if(schema.opt("type")!="object" || schema.toString().length>MAX_TOOL_CHARS)
-                        invalid("parameters 根类型必须为 object，且不超过 65536 字符。")
+                    if(schema.toString().length>MAX_TOOL_CHARS)
+                        invalid("parameters JSON Schema 不得超过 65536 字符。")
                     validateSchema(schema)
                     JSONObject().put("type","function").put("function",JSONObject().put("name",name)
                         .put("description",f.optString("description","")).put("parameters",schema))
@@ -114,34 +117,49 @@ internal data class ToolPolicy(val definitions:List<JSONObject>,val choice:Strin
         }
 
         private fun validateSchema(schema:JSONObject) {
-            // Validate structural schema keywords without claiming full JSON Schema enforcement.
-            fun visit(s:JSONObject) {
-                val props=s.opt("properties")
-                if(props!=null && props!==JSONObject.NULL) {
-                    if(props !is JSONObject) invalid("Schema properties 必须为对象。")
-                    props.keys().forEach {key->
-                        val child=props.optJSONObject(key) ?: invalid("属性 Schema 必须为对象。")
-                        visit(child)
-                    }
-                }
-                val req=s.opt("required")
-                if(req!=null && req!==JSONObject.NULL) {
-                    if(req !is JSONArray || (0 until req.length()).any{req.opt(it) !is String})
-                        invalid("Schema required 必须为字符串数组。")
-                }
-                listOf("items","additionalProperties").forEach {key->
-                    val v=s.opt(key)
-                    if(v is JSONObject) visit(v)
-                }
-                listOf("anyOf","oneOf","allOf").forEach {key->
-                    val v=s.opt(key)
-                    if(v!=null && v!==JSONObject.NULL) {
-                        if(v !is JSONArray || v.length()==0) invalid("Schema $key 必须为非空数组。")
-                        for(i in 0 until v.length()) visit(v.optJSONObject(i) ?: invalid("Schema $key 项必须为对象。"))
-                    }
+            // Structural type checks only, not validation of instances or remote refs.
+            // Iterate rather than recursively walking potentially deep schema trees.
+            val work=java.util.ArrayDeque<JSONObject>().apply{add(schema)}
+            fun child(v:Any?) {
+                when(v) {
+                    is JSONObject -> work.add(v)
+                    is Boolean -> Unit // JSON Schema permits true/false subschemas.
+                    else -> invalid("子 Schema 必须为对象或布尔值。")
                 }
             }
-            visit(schema)
+            val types=setOf("object","array","string","number","integer","boolean","null")
+            while(work.isNotEmpty()) {
+                val s=work.removeFirst()
+                if(s.has("type")) when(val type=s.opt("type")) {
+                    is String -> if(type !in types) invalid("Schema type 无效。")
+                    is JSONArray -> if(type.length()==0 || (0 until type.length()).any{type.opt(it) !in types})
+                        invalid("Schema type 必须为有效类型字符串或非空类型数组。")
+                    else -> invalid("Schema type 必须为字符串或类型数组。")
+                }
+                for(key in listOf("properties","patternProperties","\$defs","definitions","dependentSchemas")) {
+                    if(s.has(key)) {
+                        val map=s.optJSONObject(key) ?: invalid("Schema $key 必须为对象。")
+                        map.keys().forEach {child(map.get(it))}
+                    }
+                }
+                if(s.has("required")) {
+                    val req=s.optJSONArray("required") ?: invalid("Schema required 必须为字符串数组。")
+                    if((0 until req.length()).any{req.opt(it) !is String}) invalid("Schema required 必须为字符串数组。")
+                }
+                for(key in listOf("\$ref","\$dynamicRef","\$schema","\$id","\$anchor","\$dynamicAnchor"))
+                    if(s.has(key) && s.opt(key) !is String) invalid("Schema $key 必须为字符串。")
+                for(key in listOf("additionalProperties","unevaluatedProperties","additionalItems","unevaluatedItems",
+                    "contains","propertyNames","not","if","then","else")) if(s.has(key)) child(s.get(key))
+                if(s.has("items")) {
+                    val item=s.get("items")
+                    if(item is JSONArray) for(i in 0 until item.length()) child(item.get(i)) else child(item)
+                }
+                for(key in listOf("anyOf","oneOf","allOf","prefixItems")) if(s.has(key)) {
+                    val a=s.optJSONArray(key) ?: invalid("Schema $key 必须为数组。")
+                    if(a.length()==0) invalid("Schema $key 不能为空。")
+                    for(i in 0 until a.length()) child(a.get(i))
+                }
+            }
         }
     }
 }
@@ -210,7 +228,7 @@ internal class ToolOutput(private val policy:ToolPolicy,private val format:ToolF
             if(end>=0) {
                 val block=raw.substring(open.length,end).trim()
                 val parsed=if(format==ToolFormat.DEEP) parseDeepCalls(block) else {
-                    val call=if(format==ToolFormat.QWEN35 && block.startsWith("<function=")) parseXmlCall(block)
+                    val call=if(format in listOf(ToolFormat.QWEN35,ToolFormat.QWEN4) && block.startsWith("<function=")) parseXmlCall(block)
                         else parseJsonCall(block,"arguments")
                     call?.let{listOf(it)}
                 }
@@ -290,21 +308,27 @@ internal class ToolOutput(private val policy:ToolPolicy,private val format:ToolF
         }
         call(name,args)
     } catch(_:Exception) {null} }
-    private fun schemaTypes(prop:JSONObject?,root:JSONObject,depth:Int=0):Set<String> {
-        if(prop==null || depth>12) return emptySet()
+    private fun schemaTypes(prop:JSONObject?,root:JSONObject):Set<String> {
+        if(prop==null) return emptySet()
         val result=linkedSetOf<String>()
-        when(val type=prop.opt("type")) {
-            is String -> result+=type
-            is JSONArray -> for(i in 0 until type.length()) (type.opt(i) as? String)?.let{result+=it}
-        }
-        for(key in listOf("anyOf","oneOf","allOf")) prop.optJSONArray(key)?.let {a->
-            for(i in 0 until a.length()) result+=schemaTypes(a.optJSONObject(i),root,depth+1)
-        }
-        val ref=prop.optString("\$ref","")
-        if(ref.startsWith("#/")) {
-            var node:Any?=root
-            for(part in ref.substring(2).split('/')) node=(node as? JSONObject)?.opt(part.replace("~1","/").replace("~0","~"))
-            result+=schemaTypes(node as? JSONObject,root,depth+1)
+        val work=java.util.ArrayDeque<JSONObject>().apply{add(prop)}
+        val seen=java.util.Collections.newSetFromMap(java.util.IdentityHashMap<JSONObject,Boolean>())
+        while(work.isNotEmpty() && seen.size<MAX_JSON_NODES) {
+            val current=work.removeFirst()
+            if(!seen.add(current)) continue
+            when(val type=current.opt("type")) {
+                is String -> result+=type
+                is JSONArray -> for(i in 0 until type.length()) (type.opt(i) as? String)?.let{result+=it}
+            }
+            for(key in listOf("anyOf","oneOf","allOf")) current.optJSONArray(key)?.let {a->
+                for(i in 0 until a.length()) a.optJSONObject(i)?.let{work.add(it)}
+            }
+            val ref=current.optString("\$ref","")
+            if(ref.startsWith("#/")) {
+                var node:Any?=root
+                for(part in ref.substring(2).split('/')) node=(node as? JSONObject)?.opt(part.replace("~1","/").replace("~0","~"))
+                (node as? JSONObject)?.let{work.add(it)}
+            }
         }
         return result
     }
@@ -312,7 +336,7 @@ internal class ToolOutput(private val policy:ToolPolicy,private val format:ToolF
         if(raw.length>MAX_TOOL_CHARS) return null
         var rest=raw.trim()
         val result=ArrayList<ApiToolCall>()
-        val invoke=Regex("^<｜DSML｜ invoke name=\"([A-Za-z0-9_-]{1,64})\">")
+        val invoke=Regex("^<｜DSML｜ invoke name=\"($FUNCTION_NAME_PATTERN)\">")
         val parameter=Regex("^<｜DSML｜ parameter name=\"([^\"<>\\r\\n]+)\" string=\"(true|false)\">")
         while(rest.isNotEmpty()) {
             val match=invoke.find(rest) ?: return null

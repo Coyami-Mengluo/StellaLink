@@ -89,7 +89,7 @@ print()
 | --- | --- |
 | `model` | 必填，与模型列表返回的 ID 一致 |
 | `messages` | 必填，1 至 4096 条。开头可有 `system`、`developer`，后接 `user`、`assistant`、`tool`；最后一条为 `user` 或完整工具结果的 `tool`。普通内容支持字符串及 `type=text` 的纯文本数组 |
-| `tools` | 最多 128 个 `type: "function"` 工具。function 包含 name、可选 description 和 parameters JSON Schema；省略 parameters 表示无参数。根 schema 必须是 object |
+| `tools` | 最多 128 个 `type: "function"` 工具。function 包含 name、可选 description 和 parameters JSON Schema；省略 parameters 表示无参数。parameters 必须是 JSON 对象，可以用 anyOf / oneOf / $defs 等组合关键词，不要求根 type 为 object |
 | `tool_choice` | 默认有工具时 auto、否则 none。支持 auto、none、required、`{"type":"function","function":{"name":"函数名"}}`；指定名称必须已定义 |
 | `parallel_tool_calls` | 可选布尔值，默认 true；false 限制本轮最多一个调用 |
 | `max_tokens` 或 `max_completion_tokens` | 可选，正整数。两者选其一，还受手机输出上限和模型剩余上下文限制 |
@@ -110,8 +110,9 @@ OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需
 
 - assistant.tool_calls 的每项包含唯一 id、`type: "function"`、function.name 和**字符串形式**的 function.arguments（有效 JSON 对象）。有调用时 assistant.content 可省略、为空或 null。
 - 执行后为每个 ID 添加 `{"role":"tool","tool_call_id":"call_…","content":"结果文本"}`。必须补齐全部结果再继续 user/assistant 消息；可以乱序提交，模板会按原调用顺序排列。孤立、重复、遗漏 ID 返回 400。
-- 函数名为 1–64 位字母、数字、下划线或连字符；描述最多 8192 字符；单个 schema / 参数 JSON 最多 65536 字符；每条历史及每轮输出最多 64 个调用。仍限制 JSON 12 层、32768 个值、8 MiB 请求体，并拒绝重复键和非法 UTF-8。输入仍受模型实际上下文限制。
-- schema 仅作提示并校验基础结构，**没有 JSON Schema 约束解码**，strict:true 返回 400。客户端必须复核参数类型、范围、必填项和权限，禁止直接 eval/执行模型输出。工具定义不会触发下载或执行代码。
+- 函数名为 1–128 位 ASCII 字母、数字及 `_ . / : -`，例如 `mcp.weather/lookup:current.v1`；描述最多 8192 字符；单个 schema / 参数 JSON 最多 65536 字符；每条历史及每轮输出最多 64 个调用。JSON 最多 64 层、262144 个值、8 MiB 请求体，并拒绝重复键、超过 100 字符的字段名和非法 UTF-8。输入仍受模型实际上下文限制，放宽 JSON 结构并不增加模型上下文容量。
+- schema 仅作提示并校验基础结构，**没有 JSON Schema 约束解码**。`strict:true` 接受但作为普通提示工具处理，不保证严格模式；非布尔 strict 返回 400。支持 anyOf / oneOf / allOf、$defs、additionalProperties、布尔子 schema 等；本地引用可用于 XML 参数类型判断，远程 `$ref` 永不访问、下载或执行。客户端必须复核参数类型、范围、必填项和权限，禁止直接 eval/执行模型输出。
+- tools 项、function 定义、历史 tool_calls 项及其 function 中未知的 cache_control 等扩展被忽略，不进入提示。此兼容放宽仅针对这些嵌套位置，不启用内置远程工具；tool_choice 的未知字段、旧版 functions/function_call 和其他未实现的高风险功能仍拒绝。
 - auto 允许自然语言回答；none 不注入可用工具且关闭输出调用解析；required / 指定函数会提示并后置核验。没有合法调用时返回 502 `tool_choice_not_satisfied`，不会伪造调用。parallel_tool_calls:false 违反时也返回 502；这些并非语法约束。
 - 非法、未结束、超长调用块、未知函数、非对象 arguments 安全保留为普通文本。auto 下可以返回该文本；required 下仍需上述后置核验。SSE 的 error + [DONE] 表示失败，不能只看 HTTP 200，必须等流完整结束后再决定是否执行。
 
@@ -121,11 +122,14 @@ OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需
 | --- | --- |
 | Qwen3 / Qwen2.5 | system 中 tools，assistant 中 `<tool_call>{"name":…, "arguments":{…}}</tool_call>`，连续工具结果合并为 user 中多个 tool_response |
 | Qwen3.5 / MoE | 同样有 tools / tool_call / tool_response，但调用内部是 `<function=…>` 和 `<parameter=…>`，**不是 Qwen3 的 JSON 内文**；按 schema 区分字符串和其他 JSON 类型 |
+| Qwen4 / qwen4exp | 专用编码器：首条 system 含 reasoning effort 和 tools，紧凑 `<think></think>`，XML function/parameter 调用无额外分隔；结果使用独立 **tool 角色**，不沿用 Qwen3.5 的 user/tool_response。正文整体交给 Qwen4 tokenizer，控制词元与用户文本分开。引擎与真机验证状态见 phone.md |
 | DeepSeek V4.1 | 原生 `｜DSML｜ calls/invoke/parameter`，string 属性区分文本与 JSON；结果为 tool_result，system 使用模型控制词元 |
 | Llama 3 系列 | Meta JSON 模式 `{"name":…, "parameters":{…}}`，结果角色 ipython；不启用 Python 执行。不同尺寸/微调版能力不等 |
 | 其他已支持文本架构 | 保留家族聊天模板，加入明确的通用文本工具协议；不声称有原生工具训练支持 |
 
-参考：[Qwen3](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)、[Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/tokenizer_config.json)、[Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/chat_template.jinja)、[DeepSeek V4.1](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/chat_template.jinja)、[Meta Llama](https://www.llama.com/docs/model-cards-and-prompt-formats/llama3_1/) 官方模板。这是适配范围，不等于每个模型都已在手机验证，实测见 [phone.md](phone.md)。XML 模板不支持参数名含对应标签分隔符；不支持带命名空间的工具扩展。
+参考：[Qwen3](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)、[Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/tokenizer_config.json)、[Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/chat_template.jinja)、[Qwen4 编码器](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/encoding_qwen4.py)、[DeepSeek V4.1](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/chat_template.jinja)、[Meta Llama](https://www.llama.com/docs/model-cards-and-prompt-formats/llama3_1/) 官方格式。这是适配范围，不等于每个模型都已在手机验证，实测见 [phone.md](phone.md)。XML 模板不支持参数名含对应标签分隔符；MCP 命名空间可体现在 function.name 中，但服务不实现远程 MCP 协议。
+
+复杂 Agent 兼容回归夹具位于 `app/src/androidTest/assets/agent-complex-request.json`：3 个工具、34 层 JSON，含组合 schema、引用、strict 和 cache_control 等扩展。这是代表性合成请求，不是某个用户的私有对话或客户端抓包。可用 `tools/lan_agent_probe.py --complex` 通过真实 OpenAI SDK 验证 JSON/SSE 两轮调用，方法与设备限制见 phone.md。
 
 ### 最小 Python 闭环
 

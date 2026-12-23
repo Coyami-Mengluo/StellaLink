@@ -28,12 +28,16 @@ internal fun invalid(reason:String):Nothing=throw ApiFault(400,"invalid_request"
 internal fun occupied():Nothing=throw ApiFault(429,"engine_busy","手机正在处理另一个任务，请稍后重试。")
 internal fun unavailable():Nothing=throw ApiFault(503,"unavailable","局域网服务或当前模型不可用。")
 
-// Read only JSON, reject duplicate keys, avoid recursively parsing arbitrary input depth.
+internal const val MAX_JSON_DEPTH=64
+internal const val MAX_JSON_NODES=262144
+// Bounded recursion: reject depth before entering another container. JSON Schema
+// objects use several JSON levels per logical property, so 12 was too restrictive.
 internal fun parseBody(data:ByteArray):JSONObject {
     if(data.size>8*1024*1024) throw ApiFault(413,"request_too_large","请求体超过 8 MiB。")
     var nodes=0
     fun read(r:JsonReader,depth:Int):Any {
-        if(depth>12 || ++nodes>32768) invalid("JSON 嵌套或字段过多。")
+        if(depth>MAX_JSON_DEPTH) invalid("JSON 嵌套超过 64 层。")
+        if(++nodes>MAX_JSON_NODES) invalid("JSON 值数量超过 262144。")
         return when(r.peek()) {
             JsonToken.BEGIN_OBJECT -> JSONObject().also {
                 r.beginObject()
@@ -81,7 +85,8 @@ internal fun modelList(model:String,created:Long):JSONObject {
 internal class ApiChat private constructor(
     val turns:List<Turn>,val system:String,val streaming:Boolean,val usage:Boolean,
     val requestedLimit:Int?,val temperature:Float?,val topP:Float,val seed:Int,
-    val stop:List<String>,val messages:List<ApiMessage>,val tools:ToolPolicy
+    val stop:List<String>,val messages:List<ApiMessage>,val tools:ToolPolicy,
+    val systemMessages:List<String>
 ) {
     companion object {
         fun parse(bytes:ByteArray,model:String):ApiChat {
@@ -180,7 +185,7 @@ internal class ApiChat private constructor(
             }
             if(stop.size>4 || stop.any{it.length !in 1..256}) invalid("最多 4 个停止词，每个 1 至 256 个字符。")
             return ApiChat(roles,system.joinToString("\n\n"),stream,options?.flag("include_usage")==true,
-                a ?: b,temp?.toFloat(),p.toFloat(),integer("seed",Int.MIN_VALUE) ?: Random.nextInt(),stop,history,tools)
+                a ?: b,temp?.toFloat(),p.toFloat(),integer("seed",Int.MIN_VALUE) ?: Random.nextInt(),stop,history,tools,system)
         }
     }
 }

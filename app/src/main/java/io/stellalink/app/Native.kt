@@ -61,13 +61,15 @@ internal object ChatTemplate {
         format(messages(turns),thinking,system,if(deep) ChatKind.DEEP else ChatKind.QWEN,SplitKind.QWEN,false)
 
     fun forModel(model:Model,turns:List<Turn>,thinking:Boolean,system:String=""):Prompt =
-        format(messages(turns),thinking && model.thoughtControl,system,model.chatKind,model.splitKind,model.addBos)
+        if(model.archCode==12) Qwen4Prompt.encode(messages(turns),listOfNotNull(system.takeIf{it.isNotBlank()}),thinking)
+        else format(messages(turns),thinking && model.thoughtControl,system,model.chatKind,model.splitKind,model.addBos)
 
     private fun messages(turns:List<Turn>)=turns.map {
         ApiMessage(if(it.user) "user" else "assistant",if(it.user) it.text else it.replyParts().body)
     }
 
     fun forApi(model:Model,request:ApiChat):Prompt {
+        if(model.archCode==12) return Qwen4Prompt.encode(request.messages,request.systemMessages,false,request.tools)
         if(request.tools.definitions.isEmpty() && request.messages.none{it.calls.isNotEmpty() || it.role=="tool"})
             return forModel(model,request.turns,false,request.system)
         val prepared=ToolPrompt.prepare(request,model.toolFormat())

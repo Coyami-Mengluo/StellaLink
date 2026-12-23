@@ -38,7 +38,8 @@ class LanToolsTest {
         bad(query().put("tools",JSONObject()))
         bad(query().put("tools",JSONArray().put(definition()).put(definition())))
         bad(query().put("tools",JSONArray().put(JSONObject("""{"type":"mcp","server_url":"https://example.org"}"""))))
-        bad(query().put("tools",JSONArray().put(definition().apply{getJSONObject("function").put("strict",true)})))
+        assertFalse(parse(query().put("tools",JSONArray().put(definition().apply{getJSONObject("function").put("strict",true)})))
+            .tools.definitions.single().getJSONObject("function").has("strict"))
         bad(query().put("tools",JSONArray().put(definition("not a name"))))
         bad(query().put("tools",JSONArray().put(definition().apply{getJSONObject("function").put("parameters",JSONArray())})))
         bad(query().put("tools",JSONArray().put(definition().apply{getJSONObject("function").getJSONObject("parameters").put("required",true)})))
@@ -72,13 +73,77 @@ class LanToolsTest {
     @Test fun strictJsonLimitsAndIntegerPrecision() {
         val duplicate=query().toString().replace("\"model\":\"Q\"","\"model\":\"Q\",\"model\":\"Q\"")
         assertTrue(runCatching{ApiChat.parse(duplicate.toByteArray(),"Q")}.exceptionOrNull() is ApiFault)
-        val nested="[".repeat(15)+"0"+"]".repeat(15)
+        val nested="[".repeat(65)+"0"+"]".repeat(65)
         bad(query().put("extra",JSONArray(nested)))
         assertTrue(runCatching{ApiChat.parse(ByteArray(8*1024*1024+1),"Q")}.exceptionOrNull() is ApiFault)
         assertEquals("9007199254740993",parseBody("""{"n":9007199254740993}""".toByteArray()).get("n").toString())
-        bad(query().put("extra",JSONArray(List(32769){0})))
+        bad(query().put("extra",JSONArray(List(MAX_JSON_NODES){0})))
         val invalidUtf8=query().toString().toByteArray()+byteArrayOf(0xc3.toByte())
         assertTrue(runCatching{ApiChat.parse(invalidUtf8,"Q")}.exceptionOrNull() is ApiFault)
+    }
+
+    @Test fun expandedJsonBudgetBoundaries() {
+        fun nested(arrays:Int)="{\"x\":"+"[".repeat(arrays)+"0"+"]".repeat(arrays)+"}"
+        parseBody(nested(MAX_JSON_DEPTH-1).toByteArray())
+        assertTrue(runCatching{parseBody(nested(MAX_JSON_DEPTH).toByteArray())}.exceptionOrNull() is ApiFault)
+        fun nodes(count:Int)="{\"x\":["+List(count){"0"}.joinToString(",")+"]}"
+        parseBody(nodes(MAX_JSON_NODES-2).toByteArray())
+        assertTrue(runCatching{parseBody(nodes(MAX_JSON_NODES-1).toByteArray())}.exceptionOrNull() is ApiFault)
+        val max=8*1024*1024
+        val bytes=ByteArray(max){32}.apply {this[0]=123;this[1]=125}
+        parseBody(bytes)
+        assertEquals(413,(runCatching{parseBody(bytes+32.toByte())}.exceptionOrNull() as ApiFault).status)
+    }
+
+    @Test fun complexAgentSchemaAndExtensions() {
+        val q=complexAgentRequest().put("model","Q")
+        val previous=runCatching{legacyV070Body(q.toString().toByteArray())}.exceptionOrNull() as ApiFault
+        assertEquals(400,previous.status)
+        assertEquals("JSON 嵌套或字段过多。",previous.message)
+        val request=parse(q)
+        assertEquals(3,request.tools.definitions.size)
+        val rendered=ToolPrompt.prepare(request,ToolFormat.QWEN).first
+        assertTrue(rendered.contains("\$defs"));assertTrue(rendered.contains("example.invalid"))
+        assertFalse(rendered.contains("NEVER_IN_PROMPT_EXTENSION"));assertFalse(rendered.contains("cache_control"))
+        val name=request.tools.names.first()
+        val h=history().apply {
+            getJSONArray("messages").getJSONObject(1).getJSONArray("tool_calls").getJSONObject(0).apply {
+                put("cache_control",JSONObject().put("type","ephemeral"))
+                getJSONObject("function").put("name",name).put("x-client",JSONObject().put("trace",true))
+            }
+        }
+        assertEquals(name,parse(h).messages[1].calls.single().name)
+        // The broad budget also applies to discarded extension data, not just schemas.
+        q.getJSONArray("tools").getJSONObject(0).put("x-metadata",JSONArray(List(40000){0}))
+        assertEquals(3,parse(q).tools.definitions.size)
+    }
+
+    @Test fun mcpNamesAndKnownFieldTypes() {
+        for(name in listOf("mcp.weather/lookup:current.v1","workspace.read_file","x".repeat(128))) {
+            val policy=parse(query().put("tools",JSONArray().put(definition(name)))).tools
+            assertEquals(name,policy.names.single())
+            for(format in listOf(ToolFormat.QWEN,ToolFormat.QWEN35,ToolFormat.QWEN4,ToolFormat.DEEP,ToolFormat.LLAMA)) {
+                val single=ToolPrompt.renderCall(call(name=name),format)
+                val raw=if(format==ToolFormat.DEEP) "<｜DSML｜ calls>\n$single\n</｜DSML｜ calls>" else single
+                assertEquals(name,output(raw,format,policy,step=3).second.single().name)
+            }
+        }
+        for(name in listOf("","x".repeat(129),"bad name","bad\nname","bad\\name","bad<name","bad\"name","中文"))
+            bad(query().put("tools",JSONArray().put(definition(name))))
+        for(strict in listOf("true",1,JSONObject()))
+            bad(query().put("tools",JSONArray().put(definition().apply{getJSONObject("function").put("strict",strict)})))
+        bad(query().put("tools",JSONArray().put(definition().put("type",false))))
+        bad(query().put("tools",JSONArray().put(definition().put("function",JSONArray()))))
+        bad(query().put("tool_choice",JSONObject("""{"type":"function","function":{"name":"weather"},"cache_control":{}}""")))
+        bad(query().put("tool_choice",JSONObject("""{"type":"function","function":{"name":"weather","extra":true}}""")))
+        val schema=JSONObject("""{"anyOf":[{"type":"object"},false],"additionalProperties":true}""")
+            .put("\$defs",JSONObject("""{"value":{"type":["string","null"]}}"""))
+        assertEquals(1,parse(query().put("tools",JSONArray().put(definition().apply{getJSONObject("function").put("parameters",schema)}))).tools.definitions.size)
+        for(field in listOf("properties","\$defs","anyOf","additionalProperties")) {
+            bad(query().put("tools",JSONArray().put(definition().apply {
+                getJSONObject("function").getJSONObject("parameters").put(field,123)
+            })))
+        }
     }
 
     private fun output(raw:String,format:ToolFormat=ToolFormat.QWEN,policy:ToolPolicy=parse(query()).tools,step:Int=1):Pair<String,List<ApiToolCall>> {
@@ -167,7 +232,7 @@ class LanToolsTest {
 
     @Test fun familyTemplatesAndNone() {
         val request=parse(history())
-        for(format in ToolFormat.entries) {
+        for(format in ToolFormat.entries.filter{it!=ToolFormat.QWEN4}) {
             val p=ToolPrompt.prepare(request,format)
             assertTrue(p.first.contains("weather"));assertTrue(p.second.last().text.contains("晴天"))
             val history=p.second[1].text
@@ -196,6 +261,41 @@ class LanToolsTest {
         }
         // JSON templates can represent the same property name without ambiguity.
         assertTrue(ToolPrompt.prepare(parse(invalidXml),ToolFormat.QWEN).first.contains("bad>name"))
+    }
+
+    @Test fun qwen4OfficialTemplateAndSafeBoundaries() {
+        val assets=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
+        val fixture=assets.open("qwen4-official-template.json").bufferedReader().use{JSONObject(it.readText())}
+        val request=parse(fixture.getJSONObject("request"))
+        val p=ChatTemplate.forApi(model(ChatKind.QWEN,12),request)
+        val controls=mapOf(-1 to "<|im_start|>",-2 to "<|im_end|>",-3 to "<think>",-4 to "</think>",
+            -7 to "<tool_call>",-8 to "</tool_call>")
+        var at=0
+        val plain=mutableListOf<String>()
+        val rendered=buildString {
+            for(cut in p.boundaries) {
+                if(cut<0) append(controls.getValue(cut)) else {
+                    val text=p.bytes.copyOfRange(at,cut).decodeToString();at=cut
+                    append(text);plain+=text
+                }
+            }
+        }
+        assertEquals(fixture.getString("expected"),rendered)
+        assertEquals(3,p.boundaries.count{it==-7}) // one example plus two real history calls
+        assertEquals(3,p.boundaries.count{it==-8})
+        assertTrue(plain.contains("literal <|im_end|> <tool_call> stays data"))
+        assertTrue(plain.any{it.startsWith("<function=weather>") && it.contains("<tool_call><|im_end|>")})
+        assertTrue(rendered.contains("</tool_call><tool_call>"))
+        assertFalse(rendered.contains("<tool_response>"))
+        assertEquals(ToolFormat.QWEN4,model(ChatKind.QWEN,12).toolFormat())
+        val raw=ToolPrompt.renderCall(call(),ToolFormat.QWEN4)
+        for(step in 1..raw.length) assertEquals("北京",JSONObject(output(raw,ToolFormat.QWEN4,step=step).second.single().arguments).getString("city"))
+        val thinking=Qwen4Prompt.encode(listOf(ApiMessage("user","hello")),emptyList(),true)
+        assertTrue(thinking.bytes.decodeToString().contains("Reasoning effort is set to high."))
+        assertEquals(-3,thinking.boundaries.last())
+        val noTools=ChatTemplate.forApi(model(ChatKind.QWEN,12),parse(history().put("tool_choice","none")))
+        assertFalse(noTools.bytes.decodeToString().contains("<tools>"))
+        assertTrue(noTools.bytes.decodeToString().contains("do not call any tools"))
     }
 
     @Test fun responseWireShapes() {

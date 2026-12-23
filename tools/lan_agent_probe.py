@@ -12,13 +12,14 @@ import hashlib
 import http.client
 import ipaddress
 import json
+from pathlib import Path
 import ssl
 import subprocess
 import sys
 from urllib.parse import urlsplit
 
 
-def agent(ticket: dict) -> None:
+def agent(ticket: dict, complex_request: bool = False) -> None:
     import httpx
     from openai import OpenAI
 
@@ -43,13 +44,17 @@ def agent(ticket: dict) -> None:
         "name": "lookup_weather", "description": "Read current weather and observation code for a city",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
     }}]
+    if complex_request:
+        fixture = Path(__file__).resolve().parent.parent / "app/src/androidTest/assets/agent-complex-request.json"
+        tools = json.loads(fixture.read_text(encoding="utf-8"))["tools"]
+    expected = tools[0]["function"]["name"]
     with OpenAI(base_url=ticket["url"], api_key=ticket["key"], max_retries=0,
-                http_client=httpx.Client(verify=ctx, trust_env=False, timeout=90)) as client:
+                http_client=httpx.Client(verify=ctx, trust_env=False, timeout=300)) as client:
         assert client.models.list().data[0].id == ticket["model"]
         ids = set()
         for streaming in (False, True):
             messages = [{"role": "user", "content":
-                         "Call lookup_weather for Paris. Then report its temperature and observation code. Do not guess."}]
+                         f"Call {expected} for Paris with only the city argument. Then report its temperature and observation code. Do not guess."}]
 
             def request(choice):
                 kwargs = dict(model=ticket["model"], messages=messages, tools=tools, tool_choice=choice,
@@ -86,27 +91,35 @@ def agent(ticket: dict) -> None:
             call = message["tool_calls"][0]
             assert call["id"].startswith("call_") and call["id"] not in ids
             ids.add(call["id"])
-            assert call["function"]["name"] == "lookup_weather"
+            assert call["function"]["name"] == expected
             assert json.loads(call["function"]["arguments"])["city"].lower() == "paris"
+            if complex_request:
+                call["cache_control"] = {"type": "ephemeral"}
+                call["function"]["x-client"] = {"source": "agent-fixture"}
             messages.append(message)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({
                 "city": "Paris", "temperature_c": 29, "observation_code": "ZX-731"})})
             final, reason = request("none")
             assert reason == "stop" and not final.get("tool_calls")
             assert "29" in final["content"] and "731" in final["content"]
-            print("SDK Agent PASS", "SSE" if streaming else "JSON", "tool_calls -> tool -> stop", flush=True)
+            print("SDK Agent PASS", "complex" if complex_request else "basic",
+                  "SSE" if streaming else "JSON", "tool_calls -> tool -> stop", flush=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--isolated", action="store_true", help="Use the disposable .tooltest fixture package")
+    parser.add_argument("--complex", action="store_true", help="Send the deep, multi-tool Agent schema and nested extensions")
+    parser.add_argument("--qwen4", action="store_true", help="Explicitly load the handset's Qwen4-35B-A3B UD-IQ1_M fixture")
     args = parser.parse_args()
     package = "io.stellalink.app" + (".tooltest" if args.isolated else "")
     cmd = [args.adb, "-d", "shell", "am", "instrument", "-w", "-r", "-e", "class",
            "io.stellalink.app.LanPhoneTest#pairedAgentClient", "-e", "paired_agent", "yes"]
     if args.isolated:
         cmd += ["-e", "tool_fixture", "yes"]
+    if args.qwen4:
+        cmd += ["-e", "agent_qwen4", "yes"]
     cmd += [package + ".test/androidx.test.runner.AndroidJUnitRunner"]
     connected = verified = False
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
@@ -114,7 +127,7 @@ def main() -> int:
             prefix = b"INSTRUMENTATION_STATUS: ephemeral="
             if line.startswith(prefix) and not connected:
                 try:
-                    agent(json.loads(base64.b64decode(line[len(prefix):].strip(), validate=True)))
+                    agent(json.loads(base64.b64decode(line[len(prefix):].strip(), validate=True)), args.complex)
                     connected = True
                 except Exception as error:
                     # Never echo API errors/request objects that may carry pairing material.
@@ -123,7 +136,7 @@ def main() -> int:
                 verified = True
         code = proc.wait()
     if code or not (verified and connected):
-        print("FAIL: check LAN reachability, test packages and the imported Qwen3 fixture.")
+        print("FAIL: check LAN reachability, test packages and the selected imported model fixture.")
         return 1
     print("PASS: phone confirmed four requests from a different LAN IP and closed the listener.")
     return 0

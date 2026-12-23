@@ -9,7 +9,7 @@ import org.json.JSONObject
 internal object ToolPrompt {
     fun prepare(request:ApiChat,format:ToolFormat):Pair<String,List<ApiMessage>> {
         val policy=request.tools
-        if(policy.enabled && format in listOf(ToolFormat.QWEN35,ToolFormat.DEEP)) {
+        if(policy.enabled && format in listOf(ToolFormat.QWEN35,ToolFormat.QWEN4,ToolFormat.DEEP)) {
             policy.definitions.forEach {definition->
                 val props=definition.getJSONObject("function").getJSONObject("parameters").optJSONObject("properties")
                 props?.keys()?.forEach {key->validateParameterName(key,format)}
@@ -29,7 +29,7 @@ internal object ToolPrompt {
                     ToolFormat.DEEP -> "To call tools, emit <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"FUNCTION_NAME\">\n" +
                         "<｜DSML｜ parameter name=\"ARGUMENT_NAME\" string=\"true\">STRING_VALUE</｜DSML｜ parameter>\n" +
                         "</｜DSML｜ invoke>\n</｜DSML｜ calls>. Use one invoke per call; for non-string values set string=\"false\" and write JSON.\n"
-                    ToolFormat.QWEN35 -> "To call a function, output <tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAMETER_NAME>\nVALUE\n</parameter>\n</function>\n</tool_call>. " +
+                    ToolFormat.QWEN35,ToolFormat.QWEN4 -> "To call a function, output <tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAMETER_NAME>\nVALUE\n</parameter>\n</function>\n</tool_call>. " +
                         "Include every required parameter; object/array values are JSON and string values are literal text. " +
                         "Use one parameter block per argument, one tool_call block per call. Do not write text after a call.\n"
                     ToolFormat.LLAMA -> "For a function call, output a JSON object with name and parameters: " +
@@ -82,7 +82,7 @@ internal object ToolPrompt {
                 append("</｜DSML｜ invoke>")
             }
             ToolFormat.LLAMA -> JSONObject().put("name",call.name).put("parameters",args).toString()
-            ToolFormat.QWEN35 -> buildString {
+            ToolFormat.QWEN35,ToolFormat.QWEN4 -> buildString {
                 append("<tool_call>\n<function=").append(call.name).append(">\n")
                 args.keys().forEach {key->
                     validateParameterName(key,format)
@@ -93,7 +93,7 @@ internal object ToolPrompt {
             else -> "<tool_call>\n"+JSONObject().put("name",call.name).put("arguments",args)+"\n</tool_call>"
         }
     }
-    private fun validateParameterName(key:String,format:ToolFormat) {
+    internal fun validateParameterName(key:String,format:ToolFormat) {
         val delimiters=if(format==ToolFormat.DEEP) "\"<>\r\n" else "<>\r\n"
         if(key.isEmpty() || key.any{it in delimiters})
             invalid("此模型工具模板不支持空参数名或包含 XML 分隔符的参数名。")
