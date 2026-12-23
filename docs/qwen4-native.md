@@ -17,8 +17,10 @@ and format reference, not a production dependency.
   token boundaries. See [tokenizer tests](qwen4-tokenizer.md).
 - **CPU only, with RAM or RAM + storage KV/QSA.** GPU, vision/audio and MTP
   speculative decoding are not implemented. MTP-only files are not complete models.
-- Every request clears recurrent, PLE and QSA history and recomputes the supplied
-  messages. No unsafe prefix rewind or recurrent snapshots.
+- As of 0.7.2, a request can extend an exact, intact, strictly shorter processed
+  prefix. Equal, shorter or differing prefixes clear recurrent, PLE and QSA
+  state and recompute. No unsafe prefix rewind or recurrent snapshots. Changing
+  an Agent's leading tool definition/choice can invalidate the entire prefix.
 - PLE is accessed in the original read-only mapping, not expanded into a resident
   float table. Expert caches remain budgeted. Admission is a working-set estimate,
   not an OS-enforced hard RSS cap on reclaimable mmap pages.

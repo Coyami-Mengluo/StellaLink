@@ -36,22 +36,45 @@ import kotlin.concurrent.thread
 
 internal data class LanState(
     val starting:Boolean=false,val url:String="",val model:String="",
-    val fingerprint:String="",val error:String?=null,val completed:Int=0,val external:Boolean=false
+    val fingerprint:String="",val error:String?=null,val completed:Int=0,val external:Boolean=false,
+    val keyVersion:Int=0
 ) {
     val running get()=url.isNotEmpty()
     val enabled get()=running || starting
 }
 
 internal class LanAccess(
-    val app:Application,val accept:(ApiCall)->Unit,val cancel:(ApiCall)->Unit
+    val app:Application,val accept:(ApiCall)->Unit,val cancel:(ApiCall)->Unit,
+    private val loadKey:()->String={ Library(app).lanKey() },
+    private val regenerateKey:()->String={ Library(app).rotateLanKey() },
+    private val onEnded:()->Unit={}
 ) {
     private val mutable=MutableStateFlow(LanState())
     val state=mutable.asStateFlow()
     @Volatile private var current:LanHost?=null
     fun owns(host:LanHost)=current===host && !host.closed
+    fun ownsGeneration(hostId:String,version:Int)=current?.let{it.id==hostId && it.validGeneration(version)}==true
     fun key():String?=current?.takeIf{owns(it) && state.value.running}?.secret()
     fun pem():String?=current?.takeIf{owns(it) && state.value.running}?.certificate
     fun stop() {current?.close()}
+    fun rotateKey():String {
+        // Publish the persisted key and revoke old admissions atomically. Never
+        // call Studio while holding LanAccess's monitor.
+        val (next,revoked)=synchronized(this) {
+            val next=regenerateKey()
+            val host=current
+            val revoked=if(host!=null && owns(host)) {
+                val call=host.updateSecret(next)
+                if(state.value.running) mutable.update {it.copy(keyVersion=host.keyVersion)}
+                call
+            } else null
+            next to revoked
+        }
+        revoked?.let(cancel)
+        onEnded()
+        return next
+    }
+    fun cacheInvalidated()=onEnded()
 
     @Synchronized fun start(model:String,port:Int,tls:Boolean) {
         if(current!=null) return
@@ -59,7 +82,11 @@ internal class LanAccess(
             mutable.value=LanState(error="端口范围为 1024 至 65535")
             return
         }
-        val server=LanHost(this,model,port,tls)
+        val secret=runCatching { loadKey() }.getOrElse {
+            mutable.value=LanState(error="无法读取或生成访问密钥，请检查存储空间。")
+            return
+        }
+        val server=LanHost(this,model,port,tls,initialSecret=secret)
         if(!LanService.live.compareAndSet(null,server)) {
             mutable.value=LanState(error="已有局域网服务运行，请先关闭。")
             server.close()
@@ -75,7 +102,7 @@ internal class LanAccess(
         }
     }
     @Synchronized fun ready(server:LanHost,state:LanState) {
-        if(owns(server)) mutable.value=state
+        if(owns(server)) mutable.value=state.copy(keyVersion=server.keyVersion)
     }
     @Synchronized fun completed(server:LanHost,external:Boolean) {
         if(owns(server)) mutable.update {it.copy(completed=it.completed+1,external=it.external || external)}
@@ -84,6 +111,7 @@ internal class LanAccess(
         if(current===server) {
             current=null
             mutable.value=LanState(error=error)
+            onEnded()
         }
     }
 }
@@ -123,7 +151,7 @@ internal class LocalLink(val network:Network,val address:Inet4Address,val prefix
 }
 
 internal class LanHost(private val owner:LanAccess,val model:String,private val port:Int,private val tls:Boolean,
-    private val queueTimeoutMs:Long=60_000) {
+    private val queueTimeoutMs:Long=60_000,initialSecret:String="") {
     val id=UUID.randomUUID().toString()
     val created=System.currentTimeMillis()/1000
     private val done=AtomicBoolean()
@@ -133,7 +161,13 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
     private val timer=ScheduledThreadPoolExecutor(1).apply {removeOnCancelPolicy=true}
     private val workers=ThreadPoolExecutor(0,8,20,TimeUnit.SECONDS,SynchronousQueue())
     private val clients=ConcurrentHashMap.newKeySet<Socket>()
-    private val secretBytes=ByteArray(32).also { SecureRandom().nextBytes(it) }
+    // One immutable credential snapshot, including rotation during body reads.
+    private class Credential(val secret:String,val version:Int)
+    @Volatile private var credential=Credential(if(initialSecret.isNotEmpty()) initialSecret else {
+        val bytes=ByteArray(32).also { SecureRandom().nextBytes(it) }
+        "sk-sl-"+Base64.encodeToString(bytes,Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    },0)
+    val keyVersion get()=credential.version
     @Volatile var authority=""
         private set
     @Volatile var certificate:String?=null
@@ -147,9 +181,32 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
     private val waitingTimers=HashMap<ApiCall,ScheduledFuture<*>>()
     internal val queuedCount get()=synchronized(gate) {waiting.size}
 
-    fun secret()="sk-sl-"+Base64.encodeToString(secretBytes,Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-    fun authenticate(supplied:String)=!closed &&
-        MessageDigest.isEqual(secret().toByteArray(),supplied.toByteArray())
+    fun secret()=credential.secret
+    fun validGeneration(version:Int)=!closed && credential.version==version
+    fun authenticate(supplied:String):Int? {
+        val current=credential
+        return current.version.takeIf { !closed && current.secret.isNotEmpty() &&
+            MessageDigest.isEqual(current.secret.toByteArray(),supplied.toByteArray()) }
+    }
+    internal fun updateSecret(next:String):ApiCall?=synchronized(gate) {
+        if(closed) return@synchronized null
+        credential=Credential(next,credential.version+1)
+        // Old queued requests never ran: return 401 before any SSE 200.
+        waiting.forEach {call->
+            waitingTimers.remove(call)?.cancel(false)
+            call.admissionFailure=keyRevoked()
+            call.cancelled=true;call.done=true
+            call.admission.countDown()
+            call.trace("queue_key_revoked")
+        }
+        waiting.clear()
+        // Keep the active lease until native cancellation/reset completes.
+        active.get()?.takeUnless{it.done}?.also {call->
+            call.cancelled=true
+            if(!call.admitted) call.admissionFailure=keyRevoked()
+        }?.takeIf{it.admitted}
+    }
+    fun cacheInvalidated()=owner.cacheInvalidated()
     fun deadline(client:Socket,seconds:Long)=timer.schedule(
         Runnable {
             // Conscrypt close can block behind a writer. Never let that block the
@@ -160,7 +217,9 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
     fun acceptJob(call:ApiCall) {
         var start=false
         synchronized(gate) {
-            if(closed || call.cancelled) unavailable()
+            if(closed) unavailable()
+            if(!validGeneration(call.keyVersion)) throw keyRevoked()
+            if(call.cancelled) unavailable()
             if(active.get()==null) {active.set(call);start=true}
             else {
                 if(waiting.size>=4) {
@@ -176,18 +235,22 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
         try {call.admission.await()}
         catch(_:InterruptedException) {cancelJob(call);Thread.currentThread().interrupt();unavailable()}
         call.admissionFailure?.let {throw it}
-        if(!call.admitted || call.cancelled || closed) unavailable()
+        if(closed) unavailable()
+        if(!validGeneration(call.keyVersion)) throw keyRevoked()
+        if(!call.admitted || call.cancelled) unavailable()
     }
 
     // No gate monitor is held across Studio callbacks or socket writes.
     private fun dispatch(call:ApiCall) {
         try {
-            if(closed || call.cancelled) unavailable()
+            if(closed) unavailable()
+            if(!validGeneration(call.keyVersion)) throw keyRevoked()
+            if(call.cancelled) unavailable()
             owner.accept(call)
             call.admitted=true
             call.trace("accepted")
         } catch(e:Throwable) {
-            call.admissionFailure=if(e is ApiFault) e else ApiFault(503,"unavailable","无法开始请求，请稍后重试。")
+            call.admissionFailure=call.admissionFailure ?: if(e is ApiFault) e else ApiFault(503,"unavailable","无法开始请求，请稍后重试。")
             call.done=true
             call.trace("rejected",if(e is ApiFault) "code=${e.code}" else "code=admission_failure")
         } finally {
@@ -316,18 +379,24 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
                 peer.close()
                 continue
             }
-            clients.add(peer)
-            try {
-                workers.execute {
-                    try {
-                        peer.use {if(!closed) LanHttp(this,it).serve()}
-                    } catch(_:Exception) { /* A failed client must not stop the listener. */ }
-                    finally {clients.remove(peer)}
-                }
-            } catch(_:RejectedExecutionException) {
-                clients.remove(peer)
-                runCatching{peer.close()}
+            serveConnectedPeer(peer)
+        }
+    }
+
+    // Caller already checked the peer against the bound private subnet. The
+    // loopback regression fixture uses this exact worker/socket lifecycle, too.
+    internal fun serveConnectedPeer(peer:Socket):java.util.concurrent.Future<*>? {
+        clients.add(peer)
+        return try {
+            workers.submit {
+                try {peer.use {if(!closed) LanHttp(this,it).serve()}}
+                catch(_:Exception) { /* A failed client must not stop the listener. */ }
+                finally {clients.remove(peer)}
             }
+        } catch(_:RejectedExecutionException) {
+            clients.remove(peer)
+            runCatching{peer.close()}
+            null
         }
     }
 
@@ -346,7 +415,7 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
             }
         }
         active.get()?.let {cancelJob(it)}
-        secretBytes.fill(0)
+        synchronized(gate) {credential=Credential("",credential.version)}
         LanService.live.compareAndSet(this,null)
         owner.ended(this,error)
         stopService?.invoke()

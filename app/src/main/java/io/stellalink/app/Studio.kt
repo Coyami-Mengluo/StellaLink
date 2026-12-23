@@ -54,9 +54,19 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
     private val work=Executors.newSingleThreadExecutor()
     private val data=MutableStateFlow(Screen(library.models(),library.config(),app.memory()))
     val state=data.asStateFlow()
+    private sealed interface KvOwner {
+        data object None:KvOwner
+        data object Local:KvOwner
+        data class Lan(val hostId:String,val peerIp:String,val keyVersion:Int):KvOwner
+    }
     @get:JvmName("lanAccess")
-    internal val lan=LanAccess(app,::acceptRemote,::cancelRemote)
+    internal val lan=LanAccess(app,::acceptRemote,::cancelRemote,
+        library::lanKey,library::rotateLanKey,::invalidateLanKv)
     private var remoteJob:ApiCall?=null
+    // Both ownership and native mutable state belong to the single work thread.
+    // Retain only a small delivery flag, never the request/body/keys.
+    private var kvOwner:KvOwner=KvOwner.None
+    private var kvDelivery:CacheDelivery?=null
     @Volatile private var engine=0L
     @Volatile private var abort=false
     @Volatile private var interrupted:String?=null
@@ -205,6 +215,8 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
     }
     @Synchronized private fun closeEngine() {
         lan.stop()
+        kvOwner=KvOwner.None
+        kvDelivery=null
         val old=engine
         engine=0L
         try {if(old!=0L) Native.close(old)}
@@ -291,9 +303,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         work.execute {
             if(engine!=0L) {
                 try {
-                    Native.reset(engine)
-                    val actual=Native.backend(engine)
-                    data.update {it.copy(backend=actual)}
+                    resetKv()
                 } catch(e:Throwable) {
                     // Failed disk reset leaves no trustworthy prefix. Release the
                     // session instead of keeping a loaded, possibly stale model.
@@ -336,12 +346,41 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         lan.start(model.apiName,port,tls)
     }
     fun stopLan()=lan.stop()
+    fun rotateLanKey():String=lan.rotateKey()
+    private fun resetKv() {
+        kvOwner=KvOwner.None
+        kvDelivery=null
+        if(engine!=0L) {
+            Native.reset(engine)
+            val name=Native.backend(engine)
+            data.update {it.copy(backend=name)}
+        }
+    }
+    private fun invalidateLanKv() {
+        // Never skip physical cleanup because the UI is busy or assign ownership
+        // from another thread. New work also checks the generation before reuse.
+        // A late invalidation must not erase a valid subsequent/local cache.
+        try {work.execute {
+            val owner=kvOwner as? KvOwner.Lan ?: return@execute
+            if(!lan.ownsGeneration(owner.hostId,owner.keyVersion) || kvDelivery?.failed==true) {
+                try {resetKv()}
+                catch(e:Throwable) {
+                    closeEngine()
+                    message("模型状态重置失败，已释放模型。"+explain(e))
+                }
+            }
+        }} catch(_:java.util.concurrent.RejectedExecutionException) {
+            // onCleared has already queued engine destruction.
+        }
+    }
 
     // A reservation is shared with submit(). There is only one physical engine.
     // Never queue private prompts behind another client or another model load.
     @Synchronized private fun acceptRemote(job:ApiCall) {
         val s=data.value
-        if(!lan.owns(job.host) || job.cancelled) unavailable()
+        if(!lan.owns(job.host)) unavailable()
+        if(!job.host.validGeneration(job.keyVersion)) throw keyRevoked()
+        if(job.cancelled) unavailable()
         if(s.busy || remoteJob!=null) {
             remoteJob?.trace("reject_busy","source=studio stage=${s.stage}")
             occupied(remoteJob?.busyDetail() ?: "手机本地任务（${s.stage.name}）尚未结束，请稍后重试。")
@@ -372,9 +411,10 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
 
     private fun runRemote(job:ApiCall,model:Model,config:Config) {
         var wake:PowerManager.WakeLock?=null
-        var reset=false
+        val owner=KvOwner.Lan(job.host.id,job.peerIp,job.keyVersion)
         try {
             job.trace("preparing")
+            if(!job.host.validGeneration(job.keyVersion) && !job.host.closed) throw keyRevoked()
             if(abort || job.cancelled || !lan.owns(job.host)) unavailable()
             wake=thermal.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"StellaLink:LanInference").apply {
                 setReferenceCounted(false)
@@ -388,9 +428,16 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                 if(config.limit>0) minOf(config.limit,it) else it
             } ?: config.limit
             val output=AnswerFilter(request.stop,job::offer)
-            // Neither previous on-device chats nor the last client can supply KV to this request.
-            reset=true
-            Native.reset(engine)
+            // Reuse KV prefix only for consecutive requests from the same LAN client
+            // within the same active server session and key version; reset otherwise.
+            if(kvOwner!=owner || kvDelivery?.reusable!=true) {
+                try {resetKv()}
+                catch(_:Throwable) {
+                    releaseOnFinish=true
+                    throw ApiFault(500,"reset_failed","模型状态无法重置，服务已停止。")
+                }
+            }
+            if(!job.host.validGeneration(job.keyVersion) && !job.host.closed) throw keyRevoked()
             if(abort || job.cancelled || !lan.owns(job.host)) unavailable()
             var checked=0L
             val stats=Metrics(Native.generate(engine,prompt.bytes,prompt.boundaries,
@@ -417,7 +464,10 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                 data.update {it.copy(processed=processed,prompt=total,generated=count,speed=speed,layer=layer)}
                 !abort && !job.cancelled && !output.stopped
             })
-            if(!job.cancelled) output.push(ByteArray(0),final=true)
+            if(!job.cancelled) {
+                output.push(ByteArray(0),final=true)
+                job.finishOutput() // tool choice and output bounds before lease/cache commit
+            }
             job.match=output.stopped
             job.result=stats
             if(interrupted!=null) job.failure=ApiFault(503,"device_busy","手机当前无法继续推理。")
@@ -430,14 +480,24 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                 else -> ApiFault(500,"inference_error","手机推理失败，请在手机上检查模型。")
             }
         } finally {
-            if(reset && engine!=0L && !releaseOnFinish) {
-                try {
-                    Native.reset(engine)
-                    val name=Native.backend(engine)
-                    data.update {it.copy(backend=name)}
-                } catch(_:Throwable) {
-                    releaseOnFinish=true
-                    job.failure=ApiFault(500,"reset_failed","模型状态无法重置，服务已停止。")
+            // Even preparation/validation errors and cancelled output cannot
+            // preserve a cache. External invalidations run on this same executor.
+            if(engine!=0L && !releaseOnFinish) {
+                val keepKv=job.failure==null && job.result?.stopped==false && !job.cancelled && !abort &&
+                    interrupted==null && !job.delivery.failed && lan.owns(job.host) &&
+                    job.host.validGeneration(owner.keyVersion)
+                if(keepKv) {
+                    kvOwner=owner
+                    kvDelivery=job.delivery
+                    runCatching { Native.backend(engine) }.onSuccess { name->
+                        data.update {it.copy(backend=name)}
+                    }
+                } else {
+                    try {resetKv()}
+                    catch(_:Throwable) {
+                        releaseOnFinish=true
+                        job.failure=ApiFault(500,"reset_failed","模型状态无法重置，服务已停止。")
+                    }
                 }
             }
             runCatching { if(wake?.isHeld==true) wake.release() }
@@ -455,7 +515,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                     } finally {job.done=true}
                 }
             }
-            job.trace("finished",job.failure?.let {"code=${it.code}"} ?: "code=ok")
+            job.trace("finished",(job.failure?.let {"code=${it.code}"} ?: "code=ok")+" reused=${job.result?.reused ?: 0}")
             // Outside Studio's monitor: the FIFO can reserve the next engine job.
             job.host.finish(job)
         }
@@ -501,6 +561,9 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                 metrics=null,layer=0,generationStart=SystemClock.elapsedRealtime())}
             var last=SystemClock.elapsedRealtime()
             try {
+                if(kvOwner!=KvOwner.Local) {
+                    try {resetKv()} catch(e:Throwable) {closeEngine();throw e}
+                }
                 val stats=Native.generate(engine,prompt.bytes,prompt.boundaries,
                     config.limit,config.temperature,Random.nextInt()) {chunk,processed,total,count,speed,layer->
                     raw.write(chunk)
@@ -523,6 +586,9 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                     !abort
                 }
                 val result=Metrics(stats)
+                if(result.stopped || abort || releaseOnFinish) {
+                    try {resetKv()} catch(e:Throwable) {closeEngine();throw e}
+                } else kvOwner=KvOwner.Local
                 val actual=Native.backend(engine)
                 data.update {it.copy(backend=actual)}
                 val answer=raw.toString("UTF-8").trimEnd('\uFFFD')
@@ -536,6 +602,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                     save()
                 }
             } catch(e:Throwable) {
+                try {resetKv()} catch(_:Throwable) {closeEngine()}
                 data.update {it.copy(chat=s.chat,draft=text)}
                 throw e
             }

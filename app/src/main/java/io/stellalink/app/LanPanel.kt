@@ -97,7 +97,8 @@ private fun copyValue(context:Context,label:String,value:String,sensitive:Boolea
     var port by rememberSaveable {mutableStateOf("8080")}
     var https by rememberSaveable {mutableStateOf(true)}
     var confirmHttp by remember {mutableStateOf(false)}
-    var reveal by remember(status.url) {mutableStateOf(false)}
+    var confirmRotate by remember {mutableStateOf(false)}
+    var reveal by remember(status.url,status.keyVersion) {mutableStateOf(false)}
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-pem-file")) {uri->
         val pem=studio.lan.pem()
         if(uri!=null && pem!=null) scope.launch {
@@ -127,6 +128,7 @@ private fun copyValue(context:Context,label:String,value:String,sensitive:Boolea
                             Text("•••• •••• ••••",color=palette.onSurface)
                         }
                         TextButton(onClick={reveal=true}) {Text("查看")}
+                        TextButton(onClick={confirmRotate=true}) {Text("重置")}
                         Tool(Mark.Copy,"复制访问密钥",tint=palette.primary) {
                             studio.lan.key()?.let{copyValue(context,"访问密钥",it,true)}
                         }
@@ -147,7 +149,7 @@ private fun copyValue(context:Context,label:String,value:String,sensitive:Boolea
                         color=palette.onSurface,fontSize=13.sp,lineHeight=21.sp)
                     Hint("请求头使用 Authorization: Bearer 加空格与访问密钥。应用不会保存远端对话。")
                 }
-                Hint("密钥只在本次服务期间有效。关闭后再开启会更换密钥。")
+                Hint("访问密钥固定保存，重启服务后无需重新填写；需要时可手动重置。同一客户端的连续多轮对话会自动复用上下文缓存。")
             } else if(status.starting) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Hint("正在检查本地网络并启动服务…")
@@ -180,7 +182,7 @@ private fun copyValue(context:Context,label:String,value:String,sensitive:Boolea
                     else Hint("HTTP 不加密密钥、问题和回答。请仅用于可信的私人网络。",color=palette.error)
                 }
                 Hint("仅监听当前 Wi-Fi 或以太网的内网 IPv4 地址。开启后允许后台处理请求，可能增加耗电。网络断开、模型重新加载或退出应用时自动关闭。")
-                Hint("请勿对外转发端口。只把密钥交给可信的设备。")
+                Hint("访问密钥固定保存，重启服务后无需重新填写。请勿对外转发端口，只把密钥交给可信的设备。")
             }
             if(status.enabled) {
                 OutlinedButton(onClick=studio::stopLan,modifier=Modifier.fillMaxWidth()) {Text("关闭服务",color=palette.error)}
@@ -196,10 +198,20 @@ private fun copyValue(context:Context,label:String,value:String,sensitive:Boolea
         confirmHttp=false
         studio.startLan(port.toInt(),false)
     }
+    if(confirmRotate && status.running) Confirm("重置访问密钥？","重置后旧密钥会立即失效，已配置的客户端需要更新为新密钥，并清除局域网上下文缓存。",
+        "重置密钥",{confirmRotate=false}) {
+        confirmRotate=false
+        reveal=false
+        runCatching { studio.rotateLanKey() }.onSuccess {
+            Toast.makeText(context,"已生成新的访问密钥",Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(context,"无法重置密钥，请检查存储空间",Toast.LENGTH_SHORT).show()
+        }
+    }
     if(reveal && status.running) {
         val key=studio.lan.key().orEmpty()
         AlertDialog(onDismissRequest={reveal=false},properties=DialogProperties(securePolicy=SecureFlagPolicy.SecureOn),
-            title={Text("本次访问密钥")},text={Text(key,fontFamily=FontFamily.Monospace)},
+            title={Text("访问密钥")},text={Text(key,fontFamily=FontFamily.Monospace)},
             confirmButton={TextButton(onClick={copyValue(context,"访问密钥",key,true);reveal=false}) {Text("复制密钥")}},
             dismissButton={TextButton(onClick={reveal=false}) {Text("关闭")}})
     }

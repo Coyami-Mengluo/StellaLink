@@ -25,6 +25,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import javax.net.ssl.SSLContext
@@ -46,7 +47,8 @@ class LanPhoneTest {
             SystemClock.sleep(30)
         }
     }
-    private fun host(tls:Boolean=true,deep:Boolean=false,filename:String=small,body:(Studio,Client)->Unit) {
+    private fun host(tls:Boolean=true,deep:Boolean=false,filename:String=small,allowLocal:Boolean=false,body:(Studio,Client)->Unit) {
+        if(allowLocal) assumeTrue("Disposable package only",app.packageName.endsWith(".tooltest"))
         // Instrumentation restarts its target process. The disposable fixture
         // must regain foreground before loading, otherwise some phone vendors
         // freeze the no-Activity process before the LAN foreground service starts.
@@ -89,10 +91,12 @@ class LanPhoneTest {
             Log.i("StellaLinkTest","API listener ready")
             body(studio,client)
             waitFor{!studio.state.value.busy}
-            assertEquals("private handset draft",studio.state.value.draft)
-            assertEquals(history,studio.state.value.history)
-            assertEquals(chat,studio.state.value.chat)
-            assertNull(studio.state.value.metrics)
+            if(!allowLocal) {
+                assertEquals("private handset draft",studio.state.value.draft)
+                assertEquals(history,studio.state.value.history)
+                assertEquals(chat,studio.state.value.chat)
+                assertNull(studio.state.value.metrics)
+            }
             Log.i("StellaLinkTest","API tls="+tls+" deep="+deep+" remote="+studio.lan.state.value.external+
                 " completed="+studio.lan.state.value.completed+" historyPreserved=true")
             studio.stopLan()
@@ -316,16 +320,173 @@ class LanPhoneTest {
         waitFor{!studio.lan.state.value.starting}
         assertTrue(studio.lan.state.value.error,studio.lan.state.value.running)
         val next=Client(studio)
-        assertTrue(next.token!=oldKey)
+        assertEquals(oldKey,next.token)
         assertNotEquals(oldFingerprint,studio.lan.state.value.fingerprint)
+        next.request(200,key=oldKey)
+        val rotated=studio.rotateLanKey()
+        assertNotEquals(oldKey,rotated)
+        assertEquals(rotated,studio.lan.key())
         next.request(401,key=oldKey)
-        next.request(200)
-        next.begin(large).use {
+        next.request(200,key=rotated)
+        next.begin(large,key=rotated).use {
             waitFor{studio.state.value.stage==Stage.LAN}
             studio.stopLan()
             waitFor(12000){!studio.state.value.busy}
         }
         assertFalse(studio.lan.state.value.enabled)
+    }
+
+    @Test fun prefixCacheReuseAndIsolation()=host {studio,c->
+        val system="你是一个简洁的中文助手。"+"背景参考信息。".repeat(80)
+        val turn1=JSONArray()
+            .put(JSONObject().put("role","system").put("content",system))
+            .put(JSONObject().put("role","user").put("content","请回复：收到"))
+        val req1=c.chat("",false).put("messages",turn1).put("max_tokens",16)
+        val res1=JSONObject(c.request(200,req1.toString()))
+        val u1=res1.getJSONObject("usage")
+        val cached1=u1.getJSONObject("prompt_tokens_details").getInt("cached_tokens")
+        assertEquals(0,cached1)
+        val prompt1=u1.getInt("prompt_tokens")
+        val reply1=res1.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+
+        val turn2=JSONArray(turn1.toString())
+            .put(JSONObject().put("role","assistant").put("content",reply1))
+            .put(JSONObject().put("role","user").put("content",question))
+        val req2=c.chat("",false).put("messages",turn2).put("max_tokens",20)
+        val warmStart=SystemClock.elapsedRealtime()
+        val res2=JSONObject(c.request(200,req2.toString()))
+        val warmMs=SystemClock.elapsedRealtime()-warmStart
+        val u2=res2.getJSONObject("usage")
+        val cached2=u2.getJSONObject("prompt_tokens_details").getInt("cached_tokens")
+        assertTrue("Expected KV prefix reuse on turn 2, got cached=$cached2 prompt1=$prompt1",cached2>=prompt1-4)
+        val reply2=res2.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+        assertTrue(reply2,reply2.contains("北京"))
+
+        val rotated=studio.rotateLanKey()
+        val coldStart=SystemClock.elapsedRealtime()
+        val res3=JSONObject(c.request(200,req2.toString(),key=rotated))
+        val coldMs=SystemClock.elapsedRealtime()-coldStart
+        val cached3=res3.getJSONObject("usage").getJSONObject("prompt_tokens_details").getInt("cached_tokens")
+        assertEquals("Key rotation must reset LAN KV cache",0,cached3)
+        assertEquals(reply2,res3.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content"))
+        Log.i("StellaLinkTest","Qwen3-0.6B LAN KV prefix: prompt1=$prompt1 prompt2=${u2.getInt("prompt_tokens")} cached2=$cached2 afterRotate=$cached3 warm_total_ms=$warmMs cold_total_ms=$coldMs")
+    }
+
+    private fun cached(reply:JSONObject)=reply.getJSONObject("usage").getJSONObject("prompt_tokens_details").getInt("cached_tokens")
+    private fun content(reply:JSONObject)=reply.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+    private fun continuation(c:Client,initial:JSONObject,reply:JSONObject):JSONObject {
+        val messages=JSONArray(initial.getJSONArray("messages").toString())
+            .put(JSONObject().put("role","assistant").put("content",content(reply)))
+            .put(JSONObject().put("role","user").put("content","Reply exactly OK again."))
+        return c.chat("",false).put("messages",messages).put("max_tokens",3)
+    }
+    @Test fun qwen3NativeColdWarmPrefill() {
+        val model=isolatedFixture(false,small)
+        assumeTrue("Disposable Qwen3 fixture required",model!=null)
+        val m=requireNotNull(model)
+        val config=requireNotNull(m.custom)
+        val budget=m.allocation(config,app.memory())
+        assertTrue(budget.fits)
+        val id=ParcelFileDescriptor.open(File("/sdcard/Download/StellaLink",small),ParcelFileDescriptor.MODE_READ_ONLY).use {
+            Native.open(it.fd,config.context,config.threads,budget.cacheMiB,budget.budget,0)
+        }
+        try {
+            val system="Reference context for a deterministic cache measurement. ".repeat(70)
+            val user=Turn(true,"Reply exactly OK.")
+            fun run(prompt:Prompt,limit:Int):Pair<DoubleArray,ByteArray> {
+                val out=ByteArrayOutputStream()
+                val stats=Native.generate(id,prompt.bytes,prompt.boundaries,limit,0f,17) {bytes,_,_,_,_,_->out.write(bytes);true}
+                return stats to out.toByteArray()
+            }
+            val first=run(ChatTemplate.forModel(m,listOf(user),false,system),1)
+            val history=listOf(user,Turn(false,first.second.toString(Charsets.UTF_8)),Turn(true,"Reply exactly OK again."))
+            val prompt=ChatTemplate.forModel(m,history,false,system)
+            val warm=run(prompt,3)
+            Native.reset(id)
+            val cold=run(prompt,3)
+            assertTrue(warm.first[1]>=first.first[0]-4)
+            assertEquals(0.0,cold.first[1],0.0);assertArrayEquals(cold.second,warm.second)
+            assertEquals(cold.first[0],warm.first[0],0.0)
+            Log.i("StellaLinkTest","Qwen3-0.6B native 4T CPU prompt=${warm.first[0].toInt()} cached=${warm.first[1].toInt()} cold_cached=0 warm_prefill_ms=${warm.first[3]} cold_prefill_ms=${cold.first[3]} warm_ttft_ms=${warm.first[4]} cold_ttft_ms=${cold.first[4]}")
+        } finally {Native.close(id)}
+    }
+    @Test fun qwen4ExactLanPrefix()=host(filename=qwen4) {studio,c->
+        val initial=c.chat("Reply exactly OK.").put("max_tokens",1)
+        val first=JSONObject(c.request(200,initial.toString()))
+        assertEquals(0,cached(first))
+        val next=continuation(c,initial,first)
+        val warm=JSONObject(c.request(200,next.toString()))
+        assertEquals(first.getJSONObject("usage").getInt("prompt_tokens"),cached(warm))
+        val cold=JSONObject(c.request(200,next.toString()))
+        assertEquals(0,cached(cold));assertEquals(content(cold),content(warm))
+        // Reprime a short complete prefix and verify the standard SSE usage
+        // record carries exactly the same cached token accounting as JSON.
+        val primeAgain=JSONObject(c.request(200,initial.toString()))
+        val stream=continuation(c,initial,primeAgain).put("stream",true)
+            .put("stream_options",JSONObject().put("include_usage",true))
+        val lines=c.request(200,stream.toString()).lineSequence().filter{it.startsWith("data: ")}.map{it.substring(6)}.toList()
+        assertEquals("[DONE]",lines.last())
+        val frames=lines.dropLast(1).map{JSONObject(it)}
+        assertEquals(primeAgain.getJSONObject("usage").getInt("prompt_tokens"),cached(frames.last()))
+        val streamed=frames.dropLast(1).joinToString(""){it.getJSONArray("choices").getJSONObject(0).getJSONObject("delta").optString("content")}
+        assertEquals(content(warm),streamed)
+        Log.i("StellaLinkTest","Qwen4 LAN exact JSON cached=${cached(warm)} cold=${cached(cold)} SSE cached=${cached(frames.last())} output_match=true PASS")
+    }
+    @Test fun localLanIsolation()=host(allowLocal=true) {studio,c->
+        val initial=c.chat("Reply exactly OK.").put("max_tokens",1)
+        val first=JSONObject(c.request(200,initial.toString()))
+        val next=continuation(c,initial,first)
+        // LAN -> local must reset even when the text is shared, then local -> LAN
+        // must reset even when a complete prefix would otherwise match.
+        runner.runOnMainSync {studio.draft("Reply exactly OK.");studio.send()}
+        waitFor(120000){!studio.state.value.busy}
+        assertEquals(0,requireNotNull(studio.state.value.metrics).reused)
+        val localReply=studio.state.value.chat.turns.last().replyParts().body
+        val localNext=JSONObject(next.toString()).apply {
+            getJSONArray("messages").getJSONObject(1).put("content",localReply)
+        }
+        val fromLocal=JSONObject(c.request(200,localNext.toString()))
+        assertEquals(0,cached(fromLocal))
+        val rotated=studio.rotateLanKey()
+        val fresh=JSONObject(c.request(200,localNext.toString(),key=rotated))
+        assertEquals(0,cached(fresh))
+        Log.i("StellaLinkTest","Qwen3-0.6B local and rotation isolation PASS")
+    }
+    @Test fun actualOldKeyQueueRevocation()=host {studio,c->
+        val active=c.begin(c.chat("Background note. ".repeat(600)+"Count to fifty.",true).put("max_tokens",128).toString())
+        val waiting=mutableListOf<Socket>()
+        try {
+            assertTrue(active.getInputStream().bufferedReader().readLine().contains("200 OK"))
+            repeat(2){i->
+                waiting+=c.begin(c.chat("Reply exactly OK.",true).toString())
+                waitFor{LanService.live.get()?.queuedCount==i+1}
+            }
+            val rotated=studio.rotateLanKey()
+            for(socket in waiting) {
+                val raw=socket.getInputStream().readBytes().decodeToString()
+                assertTrue(raw.take(100),raw.startsWith("HTTP/1.1 401 "))
+                assertEquals("invalid_api_key",JSONObject(raw.substringAfter("\r\n\r\n")).getJSONObject("error").getString("code"))
+            }
+            c.request(401,key=c.token)
+            val fresh=JSONObject(c.request(200,c.chat("Reply exactly OK.").put("max_tokens",3).toString(),key=rotated))
+            assertEquals(0,cached(fresh));assertEquals("OK",content(fresh).trim().trimEnd('.','!'))
+            assertEquals(1,studio.lan.state.value.completed)
+            Log.i("StellaLinkTest","Qwen3 key rotation cancelled active and revoked queued TLS requests; new generation fresh PASS")
+        } finally {active.close();waiting.forEach{it.close()}}
+    }
+    @Test fun rejectedToolOutputClearsNativePrefix()=host {_,c->
+        val request=c.chat("Call lookup_weather for Paris, with the city argument.",false)
+            .put("tools",JSONArray().put(JSONObject().put("type","function").put("function",JSONObject()
+                .put("name","lookup_weather").put("description","Get current weather for a city")
+                .put("parameters",JSONObject("""{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}""")))))
+            .put("tool_choice","required").put("max_tokens",1)
+        val failure=JSONObject(c.request(502,request.toString()))
+        assertEquals("tool_choice_not_satisfied",failure.getJSONObject("error").getString("code"))
+        request.put("max_tokens",128)
+        val next=JSONObject(c.request(200,request.toString()))
+        assertEquals(0,cached(next))
+        assertEquals("tool_calls",next.getJSONArray("choices").getJSONObject(0).getString("finish_reason"))
+        Log.i("StellaLinkTest","Failed tool policy clears native prefix before immediate successful retry PASS")
     }
 
     @Test fun qwenFourTextStream()=host(filename="Qwen3-4B-Q4_K_M.gguf") {_,c->
@@ -496,17 +657,20 @@ class LanPhoneTest {
         waitFor{!studio.lan.state.value.starting}
         assertTrue(studio.lan.state.value.error,studio.lan.state.value.running)
         val next=Client(studio)
-        assertNotEquals(c.token,next.token)
+        assertEquals(c.token,next.token)
         assertNotEquals(oldFingerprint,studio.lan.state.value.fingerprint)
+        next.request(200,key=c.token)
+        val rotated=studio.rotateLanKey()
+        assertNotEquals(c.token,rotated)
         next.request(401,key=c.token)
-        next.request(200)
-        next.begin(large).use {
+        next.request(200,key=rotated)
+        next.begin(large,key=rotated).use {
             waitFor{studio.state.value.stage==Stage.LAN}
             studio.stopLan()
             waitFor(15000){!studio.state.value.busy}
         }
         assertFalse(studio.lan.state.value.enabled)
-        Log.i("StellaLinkTest","Qwen4 disconnect cancel, fresh state, key rotation and stop cancel PASS")
+        Log.i("StellaLinkTest","Qwen4 disconnect cancel, fresh state, key persistence/rotation and stop cancel PASS")
     }
     @Test fun actualTwoRequestsSerializeAndFailureCanRetry()=host {studio,c->
         val first=c.begin(c.chat("Background notes. ".repeat(650)+"\n"+question,true).toString())
@@ -588,13 +752,25 @@ class LanPhoneTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("paired_agent")=="yes")
         val useQwen4=InstrumentationRegistry.getArguments().getString("agent_qwen4")=="yes"
         host(filename=if(useQwen4) qwen4 else small) {studio,client->
+            val checkPeer=!useQwen4
+            val prime=client.chat("Reply exactly OK.").put("max_tokens",1)
+            val next=if(checkPeer) continuation(client,prime,JSONObject(client.request(200,prime.toString()))) else null
             val ticket=JSONObject().put("url",client.endpoint.toString()).put("key",client.token)
                 .put("model",client.model).put("sha256",studio.lan.state.value.fingerprint)
                 .put("certificate",requireNotNull(studio.lan.pem()))
+            if(next!=null) {
+                ticket.put("cache_probe_messages",next.getJSONArray("messages"))
+                ticket.put("return_prime_messages",prime.getJSONArray("messages"))
+            }
             runner.sendStatus(81,Bundle().apply {
                 putString("ephemeral",Base64.encodeToString(ticket.toString().toByteArray(),Base64.NO_WRAP))
             })
-            waitFor(if(useQwen4) 900000 else 240000){studio.lan.state.value.external && studio.lan.state.value.completed==4}
+            waitFor(if(useQwen4) 900000 else 240000){studio.lan.state.value.external && studio.lan.state.value.completed==(if(checkPeer) 7 else 4)}
+            if(next!=null) {
+                val switched=JSONObject(client.request(200,next.toString()))
+                assertEquals(0,cached(switched))
+                Log.i("StellaLinkTest","External PC -> phone same prompt prefix isolation PASS")
+            }
         }
     }
 }

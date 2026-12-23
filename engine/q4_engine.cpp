@@ -568,9 +568,11 @@ std::string TextEngine::backend() const {
 }
 Usage TextEngine::generate(const std::vector<int> &prompt, int limit, float temp, uint32_t seed,
                            const Stream &emit, float topP) {
-    // Hybrid recurrent histories cannot be rewound from a prefix length alone.
-    // Recompute each request until explicit, fully validated snapshots exist.
-    impl->clear();
+    // Hybrid recurrent histories cannot be rewound from a prefix length alone,
+    // but can safely extend an exact intact prefix.
+    auto &past = impl->prefix;
+    if (prompt.size() <= past.size() || !std::equal(past.begin(), past.end(), prompt.begin()))
+        impl->clear();
     Usage usage;
     try {
         auto result = generateText(

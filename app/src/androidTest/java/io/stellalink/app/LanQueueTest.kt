@@ -46,6 +46,7 @@ class LanQueueTest {
         }
         fun complete(call:ApiCall) {call.done=true;host.finish(call)}
         fun active():ApiCall=call().also {host.acceptJob(it);assertSame(it,admission())}
+        fun rotate()=host.updateSecret("fixture-new-secret-${host.keyVersion+1}")?.let{cancellations.add(it)}
         override fun close() {host.close()}
     }
     private fun waitFor(message:String,test:()->Boolean) {
@@ -137,15 +138,16 @@ class LanQueueTest {
     }
 
     /** Run the real HTTP parser and peer watcher over loopback, without a LAN service. */
-    private class Peer(val client:Socket,private val served:FutureTask<Unit>):AutoCloseable {
+    private class Peer(val client:Socket,private val served:java.util.concurrent.Future<*>,private val held:ByteArray?=null):AutoCloseable {
         val reader:BufferedReader by lazy {client.getInputStream().bufferedReader(Charsets.UTF_8)}
         fun all():String=reader.readText()
+        fun sendBody()=client.getOutputStream().apply{write(requireNotNull(held));flush()}
         override fun close() {
             runCatching{client.close()}
             served.get(5,TimeUnit.SECONDS)
         }
     }
-    private fun peer(f:Fixture,request:JSONObject,tls:Boolean=false):Peer {
+    private fun peer(f:Fixture,request:JSONObject,tls:Boolean=false,holdBody:Boolean=false):Peer {
         val loop=InetAddress.getByName("127.0.0.1")
         val cert=if(tls) HeldCertificate.Builder().commonName("Queue fixture").addSubjectAlternativeName("127.0.0.1").build() else null
         val serverTls=cert?.let {HandshakeCertificates.Builder().heldCertificate(it).build()}
@@ -155,12 +157,9 @@ class LanQueueTest {
         try {
             client.soTimeout=5000;client.connect(InetSocketAddress(loop,listener.localPort),2000)
             val server=listener.accept()
-            val served=FutureTask<Unit>{server.use {socket->
-                // LanHttp permits IOException on a gone peer, including an attempt
-                // to write the queued-cancellation error after real disconnection.
-                try {if(socket is SSLSocket) socket.startHandshake();LanHttp(f.host,socket).serve()} catch(_:java.io.IOException){}
-            }}
-            thread(name="Queue-test-loopback",isDaemon=true){served.run()}
+            // Use production worker registration and graceful-close lifecycle.
+            // A fake untracked worker can outlive the host timer and truncate 503.
+            val served=requireNotNull(f.host.serveConnectedPeer(server))
             if(client is SSLSocket) {
                 client.sslParameters=client.sslParameters.apply{endpointIdentificationAlgorithm="HTTPS"}
                 client.startHandshake()
@@ -168,9 +167,9 @@ class LanQueueTest {
             val bytes=request.toString().toByteArray()
             val head="POST /v1/chat/completions HTTP/1.1\r\nHost: ${f.host.authority}\r\n"+
                 "Authorization: Bearer ${f.host.secret()}\r\nContent-Type: application/json\r\n"+
-                "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
-            client.getOutputStream().apply{write(head.toByteArray());write(bytes);flush()}
-            return Peer(client,served)
+                "Content-Length: ${bytes.size}\r\n"+(if(holdBody) "Expect: 100-continue\r\n" else "")+"Connection: close\r\n\r\n"
+            client.getOutputStream().apply{write(head.toByteArray());if(!holdBody) write(bytes);flush()}
+            return Peer(client,served,bytes.takeIf{holdBody})
         } catch(e:Throwable) {client.close();throw e}
         finally {listener.close()}
     }
@@ -179,6 +178,46 @@ class LanQueueTest {
         assertTrue(raw.take(120),raw.startsWith("HTTP/1.1 $status "))
         assertFalse(raw.contains("HTTP/1.1 200"));assertFalse(raw.contains("text/event-stream"))
         assertEquals(code,JSONObject(raw.substringAfter("\r\n\r\n")).getJSONObject("error").getString("code"))
+    }
+
+    @Test fun rotateRevokesOldQueuedAndSlowBodyButNewWaitsForCleanup()=Fixture(app).use {f->
+        val first=f.active()
+        val old=f.host.secret();val generation=requireNotNull(f.host.authenticate(old))
+        val stale=f.call()
+        val waiting=List(3){f.call()};val tasks=waiting.mapIndexed{i,c->pending(f,c,i+1)}
+        peer(f,body(true),tls=true).use {p->
+            waitFor("Expected fourth queued old-key request"){f.host.queuedCount==4}
+            peer(f,body(true),tls=true,holdBody=true).use {slow->
+                assertEquals("HTTP/1.1 100 Continue",slow.reader.readLine());assertEquals("",slow.reader.readLine())
+                f.rotate()
+                assertEquals(null,f.host.authenticate(old));assertEquals(generation+1,f.host.authenticate(f.host.secret()))
+                tasks.forEach {rejected(result(it),401,"invalid_api_key")}
+                rawError(p.all(),401,"invalid_api_key")
+                slow.sendBody();rawError(slow.all(),401,"invalid_api_key")
+                rejected(runCatching{f.host.acceptJob(stale)},401,"invalid_api_key")
+                assertEquals(0,f.host.queuedCount);assertSame(first,f.cancellations.poll(5,TimeUnit.SECONDS))
+                assertTrue(first.cancelled);assertTrue(f.admissions.isEmpty())
+            }
+        }
+        val next=f.call();val task=pending(f,next,1)
+        f.host.finish(first);assertFalse(task.isDone)
+        f.complete(first);assertSame(next,f.admission());assertTrue(result(task).isSuccess);f.complete(next)
+    }
+
+    @Test fun unfinishedOrFailedDeliveryCannotAuthorizePrefixReuse() {
+        val pending=CacheDelivery()
+        assertFalse(pending.reusable);assertFalse(pending.failed)
+        pending.finish(false);assertFalse(pending.reusable);assertTrue(pending.failed)
+        val delivered=CacheDelivery();delivered.finish(true)
+        assertTrue(delivered.reusable);assertFalse(delivered.failed)
+    }
+
+    @Test fun toolPolicyFailureExistsBeforeEngineCompletion()=Fixture(app).use {f->
+        val request=ApiChat.parse(toolBody().toString().toByteArray(),"test")
+        val bad=ApiCall(f.host,request)
+        bad.offer("ordinary text")
+        rejected(runCatching{bad.finishOutput()},502,"tool_choice_not_satisfied")
+        assertTrue(bad.calls.isEmpty());assertFalse(bad.done)
     }
 
     @Test fun queuedTlsSseCloseIs503BeforeAny200()=Fixture(app).use {f->
@@ -229,6 +268,7 @@ class LanQueueTest {
     private fun finishResponse(call:ApiCall,tool:Boolean=false) {
         call.started=true
         call.offer(if(tool) "<tool_call>{\"name\":\"lookup\",\"arguments\":{}}</tool_call>" else "OK")
+        call.finishOutput()
         call.result=Metrics(8,0,1,1.0,1.0,0.0,0,0,0,0,false,true,0,0)
         call.done=true
         // Deliberately do NOT call host.finish here: the HTTP terminal path itself

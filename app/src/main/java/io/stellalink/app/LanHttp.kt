@@ -15,7 +15,22 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.CountDownLatch
 import javax.net.ssl.SSLSocket
 
-internal class ApiCall(val host:LanHost,val request:ApiChat) {
+internal fun keyRevoked()=ApiFault(401,"invalid_api_key","访问密钥已重置，请使用新密钥。")
+internal class CacheDelivery {
+    private enum class State { PENDING, DELIVERED, FAILED }
+    @Volatile private var state=State.PENDING
+    val failed get()=state==State.FAILED
+    val reusable get()=state==State.DELIVERED
+    // Only the owning HTTP writer transitions this once. A pending terminal
+    // response cannot authorize reuse by an already queued request.
+    fun finish(delivered:Boolean) {state=if(delivered) State.DELIVERED else State.FAILED}
+}
+internal sealed interface ApiDelta {
+    data class Text(val value:String):ApiDelta
+    data class Tool(val call:ApiToolCall,val index:Int):ApiDelta
+}
+internal class ApiCall(val host:LanHost,val request:ApiChat,val peerIp:String="",val keyVersion:Int=host.keyVersion) {
+    val delivery=CacheDelivery()
     val admission=CountDownLatch(1)
     @Volatile var admitted=false
     @Volatile var admissionFailure:ApiFault?=null
@@ -34,7 +49,7 @@ internal class ApiCall(val host:LanHost,val request:ApiChat) {
     fun busyDetail()="先前 API 请求仍在"+(if(cancelled) "取消并清理" else if(!started) "准备输入" else
         if(total>processed) "处理输入（$processed/$total token）" else "生成回复")+"，请稍后重试。"
     private companion object {val sequence=AtomicLong()}
-    val chunks=ArrayBlockingQueue<String>(256)
+    val chunks=ArrayBlockingQueue<ApiDelta>(256)
     @Volatile var cancelled=false
     @Volatile var started=false
     @Volatile var done=false
@@ -42,11 +57,29 @@ internal class ApiCall(val host:LanHost,val request:ApiChat) {
     @Volatile var result:Metrics?=null
     @Volatile var failure:ApiFault?=null
     @Volatile var toolFormat=ToolFormat.QWEN
-    fun offer(part:String) {
+    @Volatile var calls:List<ApiToolCall> = emptyList()
+        private set
+    private var textCount=0
+    // Parser belongs to the producing work thread. Validate complete output
+    // before cache commit/lease release; socket writers only consume deltas.
+    private val parser by lazy(LazyThreadSafetyMode.NONE) {ToolOutput(request.tools,toolFormat,{part->
+        if(!request.streaming) {
+            if(part.length>16*MiB-textCount) throw ApiFault(413,"output_too_large","单次回复过大，请使用流式请求。")
+            textCount+=part.length
+        }
+        enqueue(ApiDelta.Text(part))
+    },{call,index->enqueue(ApiDelta.Tool(call,index))})}
+    private fun enqueue(part:ApiDelta) {
         if(cancelled || !chunks.offer(part)) {
             cancelled=true
             throw ApiFault(503,"client_too_slow","客户端读取过慢或已断开。")
         }
+    }
+    fun offer(part:String)=parser.push(part)
+    fun finishOutput() {
+        parser.push("",final=true)
+        request.tools.verify(parser.calls)
+        calls=parser.calls.toList()
     }
 }
 
@@ -68,7 +101,7 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
         }
         throw ApiFault(431,"headers_too_large","HTTP 头过长。")
     }
-    private fun request():ApiChat? {
+    private fun request():Pair<Int,ApiChat?> {
         val request=line().split(' ')
         if(request.size!=3 || request[2] !in listOf("HTTP/1.0","HTTP/1.1")) invalid("请使用 HTTP/1.1。")
         val headers=HashMap<String,String>()
@@ -85,8 +118,8 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             "forwarded" in headers || headers.keys.any{it.startsWith("x-forwarded-")})
             throw ApiFault(403,"forbidden","请通过手机显示的地址直接连接。")
         val auth=headers["authorization"].orEmpty()
-        if(!auth.startsWith("Bearer ",true) || !server.authenticate(auth.substring(7)))
-            throw ApiFault(401,"invalid_api_key","请检查手机本次启动的 API 密钥。")
+        val keyVersion=(if(auth.startsWith("Bearer ",true)) server.authenticate(auth.substring(7)) else null)
+            ?: throw ApiFault(401,"invalid_api_key","请检查手机显示的 API 密钥。")
         if("transfer-encoding" in headers || "content-encoding" in headers)
             invalid("请发送带 Content-Length 的未压缩请求。")
         val path=request[1].removeSuffix("/")
@@ -101,7 +134,7 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
         if(length.any{it !in '0'..'9'} || size==null || size<0) invalid("Content-Length 无效。")
         if(method=="GET") {
             if(size!=0L) invalid("模型列表不接受请求体。")
-            return null
+            return keyVersion to null
         }
         if(size==0L) throw ApiFault(411,"length_required","请指定请求长度。")
         if(size>8*MiB) throw ApiFault(413,"request_too_large","请求体超过 8 MiB。")
@@ -118,7 +151,8 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             if(n<0) throw EOFException()
             offset+=n
         }
-        return ApiChat.parse(body,server.model)
+        if(!server.validGeneration(keyVersion)) throw keyRevoked()
+        return keyVersion to ApiChat.parse(body,server.model)
     }
 
     private fun write(bytes:ByteArray) {
@@ -163,14 +197,15 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             socket.soTimeout=10000
             socket.tcpNoDelay=true
             if(socket is SSLSocket) socket.startHandshake()
-            val req=request()
+            val (keyVersion,req)=request()
             deadline.cancel(false)
             if(server.closed) return
+            if(!server.validGeneration(keyVersion)) throw keyRevoked()
             if(req==null) {
                 json(modelList(server.model,server.created))
                 return
             }
-            stream(ApiCall(server,req))
+            stream(ApiCall(server,req,socket.inetAddress?.hostAddress.orEmpty(),keyVersion))
         } catch(e:ApiFault) {problem(e)}
         catch(_:SocketTimeoutException) {problem(ApiFault(408,"timeout","请求超时。"))}
         catch(_:IOException) { /* peer disconnected or TLS negotiation failed */ }
@@ -185,46 +220,51 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
         socket.soTimeout=0
         server.watchDisconnect(job,input)
         // Cover every allocation after admission, including parser setup.
-        try {server.acceptJob(job);streamAccepted(job)}
+        var delivered=false
+        try {server.acceptJob(job);delivered=streamAccepted(job)}
         finally {
+            job.delivery.finish(delivered)
+            if(!delivered && job.admitted) server.cacheInvalidated()
             if(!job.done) server.cancelJob(job)
             server.finish(job)
         }
     }
-    private fun streamAccepted(job:ApiCall) {
+    private fun streamAccepted(job:ApiCall):Boolean {
         val request=job.request
         val answer=ApiAnswer(server.model)
         val text=StringBuilder()
         var last=SystemClock.elapsedRealtime()
+        fun authorized() {if(!server.validGeneration(job.keyVersion)) throw keyRevoked()}
         fun openEvents() {
+            authorized()
             if(eventStream) return
             headers(200,"text/event-stream")
             eventStream=true
             event(answer.message("",first=true,report=request.usage))
         }
-        var parser:ToolOutput?=null
-        fun output():ToolOutput=parser ?: ToolOutput(request.tools,job.toolFormat,{part->
-            if(request.streaming) {
-                openEvents();event(answer.message(part,report=request.usage))
-            } else {
-                if(text.length+part.length>16*MiB) throw ApiFault(413,"output_too_large","单次回复过大，请使用流式请求。")
-                text.append(part)
+        fun output(delta:ApiDelta) {
+            authorized()
+            when(delta) {
+                is ApiDelta.Text -> if(request.streaming) {
+                    openEvents();event(answer.message(delta.value,report=request.usage))
+                } else text.append(delta.value)
+                is ApiDelta.Tool -> if(request.streaming) {
+                    openEvents();event(answer.message(report=request.usage,calls=listOf(delta.call),callIndex=delta.index))
+                } else Unit
             }
-        },{call,index->
-            if(request.streaming) {
-                openEvents();event(answer.message(report=request.usage,calls=listOf(call),callIndex=index))
-            }
-        }).also {parser=it}
+        }
         try {
             while(true) {
-                if(job.cancelled || server.closed) return
+                if(server.closed) return false
+                if(!server.validGeneration(job.keyVersion)) throw keyRevoked()
+                if(job.cancelled) return false
                 // The native reset/cleanup must finish before a retryable terminal
                 // error is visible. In-flight failures are not yet engine completion.
                 if(job.done) job.failure?.let {throw it}
                 if(job.started && request.streaming) openEvents()
                 val next=job.chunks.poll(160,TimeUnit.MILLISECONDS)
                 if(next!=null) {
-                    output().push(next)
+                    output(next)
                     last=SystemClock.elapsedRealtime()
                 } else if(eventStream && SystemClock.elapsedRealtime()-last>=8000) {
                     write(": keep-alive\n\n")
@@ -234,9 +274,8 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             }
             job.failure?.let { throw it }
             val stats=job.result ?: unavailable()
-            output().push("",final=true)
-            val calls=output().calls
-            request.tools.verify(calls)
+            if(!server.validGeneration(job.keyVersion)) throw keyRevoked()
+            val calls=job.calls
             val reason=if(calls.isNotEmpty()) "tool_calls" else if(stats.eos || stats.stopped || job.match) "stop" else "length"
             // An Agent may send the next tool round immediately on finish_reason,
             // before [DONE] or socket EOF. Do not retain the engine lease while
@@ -244,12 +283,16 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             server.finish(job)
             if(request.streaming) {
                 openEvents()
-                event(answer.message(finish=reason,report=request.usage))
-                if(request.usage) event(answer.message(stats=stats))
-                event("[DONE]")
-            } else json(answer.message(text.toString().takeUnless{it.isEmpty() && calls.isNotEmpty()},
-                finish=reason,stats=stats,stream=false,calls=calls))
+                authorized();event(answer.message(finish=reason,report=request.usage))
+                if(request.usage) {authorized();event(answer.message(stats=stats))}
+                authorized();event("[DONE]")
+            } else {
+                authorized()
+                json(answer.message(text.toString().takeUnless{it.isEmpty() && calls.isNotEmpty()},
+                    finish=reason,stats=stats,stream=false,calls=calls))
+            }
             server.completed(socket.inetAddress!=socket.localAddress)
+            return true
         } finally {
             if(job.done) server.finish(job)
         }

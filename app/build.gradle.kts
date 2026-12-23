@@ -21,8 +21,8 @@ android {
         applicationId = "io.stellalink.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.7.1"
+        versionCode = 9
+        versionName = "0.7.2"
         ndk { abiFilters += (providers.gradleProperty("dmxAbis").orNull ?: "arm64-v8a").split(",") }
         externalNativeBuild {
             cmake {

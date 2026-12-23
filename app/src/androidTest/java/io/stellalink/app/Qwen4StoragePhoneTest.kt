@@ -9,6 +9,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -142,6 +144,138 @@ class Qwen4StoragePhoneTest {
             Log.i("StellaLinkTest","Qwen4 live thinking timestamps_ms_chars=${points.joinToString()} generated=${result.generated} storage=${result.kvStorageBytes}")
             Native.reset(id)
         }
+    }
+
+    private data class PrefixRun(val bytes:ByteArray,val stats:Metrics,val prefillMs:Double,val initialProcessed:Int)
+
+    private fun prefixRun(id:Long,prompt:Prompt,limit:Int=3,cancelAt:Int=Int.MAX_VALUE):PrefixRun {
+        val output=ByteArrayOutputStream()
+        var initial=-1
+        val values=Native.generate(id,prompt.bytes,prompt.boundaries,limit,0f,17) {bytes,done,total,_,_,_->
+            if(initial<0) initial=done
+            output.write(bytes)
+            !(total>0 && done>=cancelAt && done<total)
+        }
+        return PrefixRun(output.toByteArray(),Metrics(values),values[3],initial)
+    }
+
+    private fun assertSameGeneration(expected:PrefixRun,actual:PrefixRun) {
+        assertEquals(expected.stats.prompt,actual.stats.prompt)
+        assertEquals(expected.stats.generated,actual.stats.generated)
+        assertEquals(expected.stats.eos,actual.stats.eos)
+        assertFalse(expected.stats.stopped);assertFalse(actual.stats.stopped)
+        assertArrayEquals(expected.bytes,actual.bytes)
+    }
+
+    private fun assertCache(run:PrefixRun,expected:Int) {
+        assertEquals("Native reused count",expected,run.stats.reused)
+        assertEquals("Initial prefill progress",expected,run.initialProcessed)
+        val usage=ApiAnswer("synthetic").message(stats=run.stats,stream=false).getJSONObject("usage")
+        assertEquals(expected,usage.getJSONObject("prompt_tokens_details").getInt("cached_tokens"))
+    }
+
+    @Test fun exactPrefixContinuationRamAndStorageMatchColdAndInvalidateOnMismatchOrCancel() {
+        val m=model();val before=files()
+        val user=Turn(true,"Reply exactly OK.")
+        val next=Turn(true,"Count from one to ten, separated by commas.")
+        val p1=ChatTemplate.forModel(m,listOf(user),false)
+        var ramWarm:PrefixRun?=null
+        for(mode in listOf(KvMode.RAM,KvMode.STORAGE)) session(m,mode) {id,fd->
+            val first=prefixRun(id,p1,limit=1)
+            assertCache(first,0);assertEquals(1,first.stats.generated)
+            // The final emitted token at limit=1 was never forwarded. The complete
+            // live recurrent/PLE/KV state therefore represents exactly p1.prompt.
+            val assistant=Turn(false,first.bytes.toString(Charsets.UTF_8))
+            val history=listOf(user,assistant)
+            val p2=ChatTemplate.forModel(m,history+next,false)
+            val warm=prefixRun(id,p2)
+            assertCache(warm,first.stats.prompt)
+            assertTrue(warm.stats.prompt>first.stats.prompt)
+            assertTrue("Exercise decoding as well as prompt prefill",warm.stats.generated>=2)
+            if(mode==KvMode.RAM) {
+                ramWarm=warm;assertEquals(0L,warm.stats.kvStorageBytes)
+            } else {
+                assertSameGeneration(requireNotNull(ramWarm),warm)
+                assertTrue(warm.stats.kvStorageBytes>0)
+                assertEquals(stat(fd).st_blocks*512L,warm.stats.kvStorageBytes)
+            }
+            // A repeated prompt is NOT a strict extension of the complete retained
+            // prefix (it is shorter than the forwarded generated state).
+            val cold=prefixRun(id,p2)
+            assertCache(cold,0);assertSameGeneration(warm,cold)
+            assertTrue(warm.prefillMs>0 && cold.prefillMs>0)
+            assertTrue(warm.stats.ttft>0 && cold.stats.ttft>0)
+
+            // Most of the template and the second user turn are the same, but the
+            // first user message differs: partial LCP is unsafe for recurrent state.
+            val changed=ChatTemplate.forModel(m,listOf(Turn(true,"Reply exactly YES."),assistant,next),false)
+            val mismatch=prefixRun(id,changed,limit=1)
+            assertCache(mismatch,0)
+            Native.reset(id)
+            if(fd>=0) assertEquals(0L,stat(fd).st_size)
+            val cleanMismatch=prefixRun(id,changed,limit=1)
+            assertSameGeneration(mismatch,cleanMismatch)
+
+            // Reprime the short exact prefix. Cancel in the middle of its longer
+            // continuation; cleanup must invalidate it without a caller reset.
+            val primed=prefixRun(id,p1,limit=1)
+            assertCache(primed,0);assertArrayEquals(first.bytes,primed.bytes)
+            val cancelPrompt=ChatTemplate.forModel(m,history+Turn(true,"word ".repeat(32)+"Reply OK."),false)
+            val canceled=prefixRun(id,cancelPrompt,cancelAt=primed.stats.prompt+16)
+            assertCache(canceled,primed.stats.prompt)
+            assertTrue("Must cancel inside continued prefill",canceled.stats.stopped)
+            assertEquals(0,canceled.stats.generated);assertEquals(0L,canceled.stats.kvStorageBytes)
+            if(fd>=0) assertEquals(0L,stat(fd).st_size)
+            val recovered=prefixRun(id,p2)
+            assertCache(recovered,0);assertSameGeneration(cold,recovered)
+            Log.i("StellaLinkTest","Qwen4 prefix $mode cached=${warm.stats.reused}/${warm.stats.prompt} " +
+                "cold_prefill_ms=${cold.prefillMs} warm_prefill_ms=${warm.prefillMs} " +
+                "cold_ttft_ms=${cold.stats.ttft} warm_ttft_ms=${warm.stats.ttft} " +
+                "generated=${warm.stats.generated} mismatch_cached=${mismatch.stats.reused} " +
+                "cancel_cached=${canceled.stats.reused} fresh_cached=${recovered.stats.reused} storage=${warm.stats.kvStorageBytes}")
+        }
+        assertEquals(before,files())
+    }
+
+    @Test fun shortStoragePrefixSmoke() {
+        val m=model()
+        session(m,KvMode.STORAGE) {id,fd->
+            val user=Turn(true,"Reply exactly OK.")
+            val first=prefixRun(id,ChatTemplate.forModel(m,listOf(user),false),limit=1)
+            assertCache(first,0)
+            val history=listOf(user,Turn(false,first.bytes.toString(Charsets.UTF_8)))
+            val next=ChatTemplate.forModel(m,history+Turn(true,"Count to three."),false)
+            val warm=prefixRun(id,next,limit=2)
+            assertCache(warm,first.stats.prompt);assertTrue(warm.stats.kvStorageBytes>0)
+            val cold=prefixRun(id,next,limit=2)
+            assertCache(cold,0);assertSameGeneration(warm,cold)
+            Native.reset(id);assertEquals(0L,stat(fd).st_size)
+            Log.i("StellaLinkTest","Qwen4 short storage-only prefix smoke cached=${warm.stats.reused}/${warm.stats.prompt} output_match=true reset=PASS")
+        }
+    }
+
+    @Test fun actualQwen4ToolTemplatesOnlyExtendWithUnchangedLeadingPolicy() {
+        // Deterministic, synthetic OpenAI history. No model/phone inference is
+        // needed to establish which prompt layouts can be strict token prefixes.
+        val user=ApiMessage("user","Look up the fixture observation.")
+        val tool=JSONObject().put("type","function").put("function",JSONObject()
+            .put("name","lookup").put("description","Read a synthetic observation")
+            .put("parameters",JSONObject().put("type","object")))
+        val definitions=JSONArray().put(tool)
+        fun policy(choice:String)=ToolPolicy.parse(JSONObject().put("tools",definitions).put("tool_choice",choice))
+        val first=Qwen4Prompt.encode(listOf(user),emptyList(),false,policy("required"))
+        val history=listOf(user,ApiMessage("assistant","",listOf(ApiToolCall("call_fixture","lookup","{}"))),
+            ApiMessage("tool","Synthetic observation: 29",toolCallId="call_fixture"))
+        val same=Qwen4Prompt.encode(history,emptyList(),false,policy("required"))
+        val changed=Qwen4Prompt.encode(history,emptyList(),false,policy("none"))
+        fun extendsPrefix(later:Prompt)=later.bytes.size>=first.bytes.size && later.boundaries.size>=first.boundaries.size &&
+            later.bytes.copyOf(first.bytes.size).contentEquals(first.bytes) &&
+            later.boundaries.copyOf(first.boundaries.size).contentEquals(first.boundaries)
+        // Equal plain-piece offsets and trusted control boundaries imply equal
+        // original BPE token IDs. Any generated assistant text still needs an exact
+        // re-encoding match; this does not promise that a real XML tool call hits.
+        assertTrue(extendsPrefix(same))
+        assertFalse(extendsPrefix(changed))
     }
 
     @Test fun failedOpenPreservesModelAndLeavesNoScratchPath() {

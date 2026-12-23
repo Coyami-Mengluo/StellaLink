@@ -262,7 +262,8 @@ internal class ApiAnswer(private val model:String) {
                 .put("finish_reason",finish ?: JSONObject.NULL).put("logprobs",JSONObject.NULL))
         }
         if(stats!=null) response.put("usage",JSONObject().put("prompt_tokens",stats.prompt)
-            .put("completion_tokens",stats.generated).put("total_tokens",stats.prompt+stats.generated))
+            .put("completion_tokens",stats.generated).put("total_tokens",stats.prompt+stats.generated)
+            .put("prompt_tokens_details",JSONObject().put("cached_tokens",stats.reused)))
         else if(report) response.put("usage",JSONObject.NULL)
         return response.put("choices",choices)
     }

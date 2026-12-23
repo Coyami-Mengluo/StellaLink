@@ -51,6 +51,11 @@ def agent(ticket: dict, complex_request: bool = False) -> None:
     with OpenAI(base_url=ticket["url"], api_key=ticket["key"], max_retries=0,
                 http_client=httpx.Client(verify=ctx, trust_env=False, timeout=300)) as client:
         assert client.models.list().data[0].id == ticket["model"]
+        if "cache_probe_messages" in ticket:
+            probe = client.chat.completions.create(model=ticket["model"],
+                messages=ticket["cache_probe_messages"], temperature=0, max_tokens=3)
+            assert probe.usage.prompt_tokens_details.cached_tokens == 0
+            print("Phone -> external PC same-prefix isolation PASS", flush=True)
         ids = set()
         for streaming in (False, True):
             messages = [{"role": "user", "content":
@@ -106,6 +111,15 @@ def agent(ticket: dict, complex_request: bool = False) -> None:
             assert "29" in final["content"] and "731" in final["content"]
             print("SDK Agent PASS", "complex" if complex_request else "basic",
                   "SSE" if streaming else "JSON", "tool_calls -> tool -> stop", flush=True)
+        if "return_prime_messages" in ticket:
+            prime = client.chat.completions.create(model=ticket["model"],
+                messages=ticket["return_prime_messages"], temperature=0, max_tokens=1)
+            # This prime comes from the same external client as the preceding
+            # Agent turn. A dense model may legitimately reuse a short common
+            # template prefix. The subsequent *different* handset peer must miss.
+            reused = prime.usage.prompt_tokens_details.cached_tokens
+            assert 0 <= reused < prime.usage.prompt_tokens
+            print("External prime complete; fixture checks phone cache isolation", flush=True)
 
 
 def main() -> int:
@@ -161,7 +175,7 @@ def main() -> int:
     if code or not (verified and connected):
         print("FAIL: check LAN reachability, test packages and the selected imported model fixture.")
         return 1
-    print("PASS: phone confirmed four requests from a different LAN IP and closed the listener.")
+    print("PASS: phone confirmed external Agent requests, optional peer isolation, and closed the listener.")
     return 0
 
 

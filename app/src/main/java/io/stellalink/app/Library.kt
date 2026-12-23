@@ -12,9 +12,11 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.provider.OpenableColumns
 import android.util.AtomicFile
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 
@@ -241,11 +243,36 @@ val socName: String get() = if(Build.VERSION.SDK_INT >= 31) {
     if(Build.SOC_MODEL.equals("O3",true)) "玄戒 O3" else Build.SOC_MODEL
 } else Build.HARDWARE
 
-/** Metadata in app-private preferences. Conversation text stays out of Android backup. */
+/** Metadata in app-private preferences. Conversation text and LAN key stay out of Android backup. */
 internal class Library(private val ctx: Context) {
     private val prefs=ctx.getSharedPreferences("launch",0)
     private val history=AtomicFile(File(ctx.noBackupFilesDir,"chats-v1.json"))
+    private val lanKeyFile=AtomicFile(File(ctx.noBackupFilesDir,"lan-key-v1.txt"))
     private val resolver=ctx.contentResolver
+
+    private fun generateLanKey():String {
+        val bytes=ByteArray(32).also { SecureRandom().nextBytes(it) }
+        return "sk-sl-"+Base64.encodeToString(bytes,Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+    @Synchronized fun lanKey():String {
+        // AtomicFile.readFully also recovers an interrupted previous write.
+        val existing=runCatching { String(lanKeyFile.readFully(),Charsets.UTF_8) }.getOrNull()
+        if(existing!=null && Regex("sk-sl-[A-Za-z0-9_-]{43}").matches(existing)) return existing
+        return rotateLanKey()
+    }
+    @Synchronized fun rotateLanKey():String {
+        val key=generateLanKey()
+        val stream=lanKeyFile.startWrite()
+        try {
+            stream.write(key.toByteArray(Charsets.UTF_8))
+            lanKeyFile.finishWrite(stream)
+        } catch(ex:Exception) {
+            lanKeyFile.failWrite(stream)
+            throw ex
+        }
+        check(String(lanKeyFile.readFully(),Charsets.UTF_8)==key) {"访问密钥未成功保存"}
+        return key
+    }
 
     fun models():List<Model> = runCatching {
         val raw=JSONArray(prefs.getString("library","[]"))
