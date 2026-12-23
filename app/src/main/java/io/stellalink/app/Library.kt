@@ -40,7 +40,8 @@ data class Model(
     val experts: Int, val top: Int, val slice: Long, val quantId: Int, val vocab: Int = 151936,
     val layerBudget:Long=0,val archCode:Int=-1,val chatCode:Int=-1,val splitCode:Int=-1,
     val typeMask:Long=0,val outputCode:Int=-1,val flags:Int=-1,val recurrentBytes:Long=0,
-    val custom:Config?=null,val kvLayers:Int=layers,val headBytes:Long=0
+    val custom:Config?=null,val kvLayers:Int=layers,val headBytes:Long=0,
+    val q4KvBytes:Long=0,val q4PoolBytes:Long=0,val q4PoolSize:Int=0,val q4WorkspaceBytes:Long=0
 ) {
     val deep get() = archCode==2 || (archCode<0 && quantId==19 && vocab==129280 && layers==40 && dim==5120)
     val moe get() = experts > 0
@@ -62,16 +63,17 @@ data class Model(
 
     fun json() = JSONArray(listOf(uri,file,size,shared,maxContext,perToken,layers,dim,
         experts,top,slice,quantId,vocab,layerBudget,archCode,chatCode,splitCode,typeMask,outputCode,flags,recurrentBytes,
-        custom?.json() ?: JSONObject.NULL,kvLayers,headBytes))
+        custom?.json() ?: JSONObject.NULL,kvLayers,headBytes,q4KvBytes,q4PoolBytes,q4PoolSize,q4WorkspaceBytes))
     companion object {
         fun parse(a: JSONArray) = Model(a.getString(0),a.getString(1),a.getLong(2),a.getLong(3),
             a.getInt(4),a.getLong(5),a.getInt(6),a.getInt(7),a.getInt(8),a.getInt(9),a.getLong(10),a.getInt(11),
             a.optInt(12,151936),a.optLong(13,0),a.optInt(14,-1),a.optInt(15,-1),a.optInt(16,-1),
-            a.optLong(17,0),a.optInt(18,-1),a.optInt(19,-1),a.optLong(20,0),a.optJSONArray(21)?.profile(),a.optInt(22,a.getInt(6)),a.optLong(23,0))
+            a.optLong(17,0),a.optInt(18,-1),a.optInt(19,-1),a.optLong(20,0),a.optJSONArray(21)?.profile(),a.optInt(22,a.getInt(6)),a.optLong(23,0),a.optLong(24,0),a.optLong(25,0),a.optInt(26,0),a.optLong(27,0))
 
         fun inspected(uri:String,name:String,m:LongArray)=Model(uri,name.take(180),m[0],m[1],m[2].toInt(),m[3],
             m[4].toInt(),m[5].toInt(),m[6].toInt(),m[7].toInt(),m[8],m[9].toInt(),m[10].toInt(),m[11],
-            m[12].toInt(),m[13].toInt(),m[14].toInt(),m[15],m[16].toInt(),m[17].toInt(),m[18],kvLayers=m[19].toInt(),headBytes=m[20])
+            m[12].toInt(),m[13].toInt(),m[14].toInt(),m[15],m[16].toInt(),m[17].toInt(),m[18],kvLayers=m[19].toInt(),headBytes=m[20],q4KvBytes=m.getOrElse(21){0},q4PoolBytes=m.getOrElse(22){0},
+            q4PoolSize=m.getOrElse(23){0}.takeIf{it in 2L..256L}?.toInt() ?: 0,q4WorkspaceBytes=m.getOrElse(24){0})
     }
 }
 
@@ -90,8 +92,7 @@ fun Config.forModel(model:Model):Config {
     val conservative=model.deep && model.custom==null
     return copy(context=tokens,limit=limit.coerceAtMost(tokens),
         thinking=thinking && model.thoughtControl && !conservative,
-        gpu=if(conservative || model.pathIssue(gpu)!=null) 0 else gpu,
-        kvMode=if(model.qwen4) KvMode.RAM else kvMode)
+        gpu=if(conservative || model.pathIssue(gpu)!=null) 0 else gpu)
 }
 
 data class Turn(val user: Boolean,val text: String,val note: String = "",val thinking:Boolean=false)
@@ -134,27 +135,20 @@ data class Memory(val available: Long, val total: Long, val threshold: Long,
 fun Context.memory(): Memory {
     val info=ActivityManager.MemoryInfo()
     getSystemService(ActivityManager::class.java).getMemoryInfo(info)
-    return Memory(info.availMem,info.totalMem,info.threshold,StatFs(filesDir.path).availableBytes,
+    return Memory(info.availMem,info.totalMem,info.threshold,StatFs(cacheDir.path).availableBytes,
         getSystemService(PowerManager::class.java).currentThermalStatus,info.lowMemory)
 }
 
 data class Allocation(val base: Long,val cacheMiB: Int,val budget: Long,
                       val storageBytes:Long=0,val storageFits:Boolean=true,val streaming:Boolean=false,
-                      val gpuContext:Int=0) {
+                      val gpuContext:Int=0,val issue:String?=null) {
     val needed get()=base+cacheMiB*MiB
-    val fits get()=needed<=budget && storageFits
+    val fits get()=issue==null && needed<=budget && storageFits
 }
 
 fun Model.allocation(settings: Config,memory: Memory): Allocation {
     val config=settings.forModel(this)
-    if(qwen4) {
-        // Native HC/GDN state and QSA pools use RAM. PLE is a read-only lazy lookup,
-        // not a materialized tensor; the existing expert cache remains bounded.
-        val base=shared+recurrentBytes+perToken*config.context+8*slice+384*MiB
-        val free=((memory.usable-base)/MiB).coerceIn(0L,Int.MAX_VALUE.toLong()).toInt()
-        val cache=minOf(if(config.cacheMiB<0) free else config.cacheMiB,free)
-        return Allocation(base,cache,memory.usable)
-    }
+    if(qwen4) return qwen4Allocation(config,memory)
     if(config.gpu.fullGpu) {
         // Weight bytes, one extra layer during growth, at most 16 × 32
         // query heads of FP32 scores, staging and command storage.
@@ -202,6 +196,45 @@ fun Model.allocation(settings: Config,memory: Memory): Allocation {
     val free=((memory.usable-base)/MiB).coerceIn(0L,Int.MAX_VALUE.toLong()).toInt()
     val cache=if(moe) minOf(if(config.cacheMiB<0) free else config.cacheMiB,free) else 0
     return Allocation(base,cache,memory.usable,if(disk) kv else 0,!disk || canStore,streamed)
+}
+// Mirrors q4::TextEngine's checked budget. K/V and FP16 QSA pool keys can be
+// backed by KvStore; recurrent state, prefix/selection arrays and bounded I/O stay RAM.
+internal const val MAX_KV_STORAGE_BYTES=1L shl 42
+internal val Model.qwen4StorageReady get()=qwen4 && q4KvBytes>0 && q4KvBytes<=perToken &&
+    q4PoolBytes>0 && q4PoolBytes==(perToken-q4KvBytes)/2 && (perToken-q4KvBytes)%2==0L && q4PoolSize in 2..256 &&
+    q4WorkspaceBytes in 16*MiB..4*GiB
+internal val Model.needsInspection get()=layerBudget==0L || archCode<0 ||
+    (if(qwen4) !qwen4StorageReady else headBytes==0L)
+
+private fun Model.qwen4Allocation(config:Config,memory:Memory):Allocation {
+    fun invalid(reason:String)=Allocation(0,0,memory.usable,issue=reason)
+    if(!qwen4StorageReady) return invalid("Qwen4 模型索引需要更新，请等待检查或重新导入原文件。")
+    return try {
+        check(config.context in 64..maxContext && config.cacheMiB>=-1)
+        check(shared>=0 && recurrentBytes>=0 && slice>=0)
+        val tokens=config.context.toLong()
+        val pools=tokens/q4PoolSize
+        val store=Math.addExact(Math.multiplyExact(q4KvBytes,tokens),Math.multiplyExact(q4PoolBytes,pools))
+        if(store<=0 || store>MAX_KV_STORAGE_BYTES) return invalid("Qwen4 KV 容量超出安全上限，请缩短上下文。")
+        val dynamic=Math.addExact(Math.multiplyExact(32L,tokens),Math.multiplyExact(8L,pools))
+        val fixed=listOf(shared,recurrentBytes,Math.multiplyExact(8L,slice),384*MiB,q4WorkspaceBytes,dynamic)
+            .fold(0L,Math::addExact)
+        val ram=Math.addExact(fixed,store)
+        val disk=when(config.kvMode) {
+            KvMode.RAM -> false
+            KvMode.STORAGE -> true
+            KvMode.AUTO -> ram>memory.usable
+        }
+        val base=if(disk) fixed else ram
+        val canStore=memory.storage>=Math.addExact(store,512*MiB)
+        val free=((memory.usable-base)/MiB).coerceIn(0L,Int.MAX_VALUE.toLong()).toInt()
+        val cache=minOf(if(config.cacheMiB<0) free else config.cacheMiB,free)
+        Allocation(base,cache,memory.usable,if(disk) store else 0,!disk || canStore)
+    } catch(_:ArithmeticException) {
+        invalid("Qwen4 索引容量溢出，请重新检查模型并缩短上下文。")
+    } catch(_:IllegalStateException) {
+        invalid("Qwen4 模型或配置参数无效，请重新检查。")
+    }
 }
 val deviceName: String get() = if(Build.DEVICE=="lhasa") "Xiaomi 18 Fold" else Build.MODEL
 val socName: String get() = if(Build.VERSION.SDK_INT >= 31) {

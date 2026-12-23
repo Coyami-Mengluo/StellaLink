@@ -72,6 +72,11 @@ class LanPhoneTest {
                 val backend=studio.state.value.backend
                 assertTrue("Qwen4 must use the self-developed C++ route: $backend",backend.startsWith("Stella Qwen4 CPU / ") && backend.contains("native HC+QSA+PLE"))
                 Log.i("StellaLinkTest","Qwen4 native route verified: $backend")
+                if(InstrumentationRegistry.getArguments().getString("qwen4_storage")=="yes") {
+                    assertTrue("Qwen4 must actually open the native storage route",backend.contains("KV storage + QSA pools"))
+                    assertTrue(requireNotNull(studio.state.value.allocation).storageBytes>0)
+                    Log.i("StellaLinkTest","Qwen4 native K/V and QSA storage route verified")
+                }
             }
             val history=studio.state.value.history
             val chat=studio.state.value.chat
@@ -113,7 +118,9 @@ class LanPhoneTest {
         return ParcelFileDescriptor.open(source,ParcelFileDescriptor.MODE_READ_ONLY).use {
             Log.i("StellaLinkTest","API fixture inspect $name")
             Model.inspected(Uri.fromFile(source).toString(),name,Native.inspect(it.fd)).copy(
-                custom=Config(context=4096,limit=512,threads=4,temperature=0f,gpu=0,cacheMiB=256))
+                custom=Config(context=4096,limit=512,threads=4,temperature=0f,gpu=0,cacheMiB=256,
+                    kvMode=if(name==qwen4 && InstrumentationRegistry.getArguments().getString("qwen4_storage")=="yes")
+                        KvMode.STORAGE else KvMode.RAM))
         }
     }
 
@@ -284,8 +291,11 @@ class LanPhoneTest {
             val reader=first.getInputStream().bufferedReader()
             assertTrue(reader.readLine().contains("200 OK"))
             waitFor{studio.state.value.stage==Stage.LAN}
-            c.request(429,c.chat(question).toString())
-            c.request(200)
+            c.begin(c.chat(question).toString()).use {
+                waitFor{LanService.live.get()?.queuedCount==1}
+                c.request(200)
+            }
+            waitFor{LanService.live.get()?.queuedCount==0}
         }
         waitFor(12000){!studio.state.value.busy}
         assertEquals(0,studio.lan.state.value.completed)
@@ -466,8 +476,11 @@ class LanPhoneTest {
         c.begin(large).use {socket->
             assertTrue(socket.getInputStream().bufferedReader().readLine().contains("200 OK"))
             waitFor{studio.state.value.stage==Stage.LAN}
-            c.request(429,c.chat("Reply exactly OK.").toString())
-            c.request(200)
+            c.begin(c.chat("Reply exactly OK.").toString()).use {
+                waitFor{LanService.live.get()?.queuedCount==1}
+                c.request(200)
+            }
+            waitFor{LanService.live.get()?.queuedCount==0}
         }
         waitFor(15000){!studio.state.value.busy}
         assertEquals(0,studio.lan.state.value.completed)
@@ -494,6 +507,62 @@ class LanPhoneTest {
         }
         assertFalse(studio.lan.state.value.enabled)
         Log.i("StellaLinkTest","Qwen4 disconnect cancel, fresh state, key rotation and stop cancel PASS")
+    }
+    @Test fun actualTwoRequestsSerializeAndFailureCanRetry()=host {studio,c->
+        val first=c.begin(c.chat("Background notes. ".repeat(650)+"\n"+question,true).toString())
+        try {
+            val reader=first.getInputStream().bufferedReader()
+            assertTrue(reader.readLine().contains("200 OK"))
+            waitFor{studio.state.value.stage==Stage.LAN}
+            c.begin(c.chat(question).toString()).use {second->
+                waitFor{LanService.live.get()?.queuedCount==1}
+                c.request(200) // A queued inference must not monopolize model discovery.
+                val a=reader.readText()
+                assertTrue(a.contains("[DONE]"))
+                val b=second.getInputStream().readBytes().decodeToString()
+                assertTrue(b.take(200),b.startsWith("HTTP/1.1 200 "))
+                assertTrue(JSONObject(b.substringAfter("\r\n\r\n")).getJSONArray("choices")
+                    .getJSONObject(0).getJSONObject("message").getString("content").isNotBlank())
+            }
+        } finally {first.close()}
+        waitFor{studio.lan.state.value.completed==2 && !studio.state.value.busy}
+        val tooLong=c.chat("word ".repeat(9000)).toString()
+        assertEquals("context_length_exceeded",JSONObject(c.request(400,tooLong)).getJSONObject("error").getString("code"))
+        // No delay, no retry: terminal errors must mean cleanup really completed.
+        c.request(200,c.chat(question).toString())
+        Log.i("StellaLinkTest","Actual TLS two-request serialization / discovery / failure-immediate-retry PASS")
+    }
+
+    @Test fun qwen4QueueCapacityDisconnectAndClose()=host(filename=qwen4) {studio,c->
+        val first=c.begin(c.chat("Background notes. ".repeat(600)+"Count to one hundred.",true)
+            .put("max_tokens",256).toString())
+        val queued=mutableListOf<Socket>()
+        try {
+            assertTrue(first.getInputStream().bufferedReader().readLine().contains("200 OK"))
+            repeat(4) {index->
+                queued+=c.begin(c.chat("Reply exactly OK.").toString())
+                waitFor{LanService.live.get()?.queuedCount==index+1}
+            }
+            val rejected=JSONObject(c.request(429,c.chat("Reply exactly OK.").toString()))
+            assertEquals("engine_busy",rejected.getJSONObject("error").getString("code"))
+            c.request(200)
+            queued.removeAt(1).close()
+            waitFor{LanService.live.get()?.queuedCount==3}
+            queued+=c.begin(c.chat("Reply exactly OK.").toString())
+            waitFor{LanService.live.get()?.queuedCount==4}
+            assertEquals(0,studio.lan.state.value.completed)
+            runner.runOnMainSync {studio.unload()}
+            for(socket in queued) {
+                val response=socket.getInputStream().readBytes().decodeToString()
+                assertTrue(response.take(200),response.startsWith("HTTP/1.1 503 "))
+                assertEquals("unavailable",JSONObject(response.substringAfter("\r\n\r\n"))
+                    .getJSONObject("error").getString("code"))
+            }
+            waitFor(15000){!studio.state.value.busy}
+            assertEquals(0,studio.lan.state.value.completed)
+            assertNull(studio.state.value.loaded)
+            Log.i("StellaLinkTest","Qwen4 actual TLS queue full / disconnect frees slot / discovery / close-503 PASS")
+        } finally {first.close();queued.forEach {it.close()}}
     }
     @Test fun deepSeekAgentNonStreaming()=host(deep=true) {_,c->agentCycle(c,false,"required")}
     @Test fun deepSeekAgentStreaming()=host(deep=true) {_,c->agentCycle(c,true,"required")}

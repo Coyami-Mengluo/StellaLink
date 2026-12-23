@@ -95,9 +95,9 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         }
         work.execute {
             val old=data.value.catalog
-            if(old.any {it.layerBudget==0L || it.archCode<0 || it.headBytes==0L}) {
+            if(old.any {it.needsInspection}) {
                 val updated=old.map { model ->
-                    if(model.layerBudget!=0L && model.archCode>=0 && model.headBytes!=0L) model
+                    if(!model.needsInspection) model
                     else runCatching {library.inspect(model.uri.toUri(),downloaded=true).copy(custom=model.custom)}.getOrDefault(model)
                 }
                 synchronized(this) {
@@ -151,16 +151,23 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         interrupted=null
         releaseOnFinish=false
         data.update {it.copy(stage=stage,loading=model,stopping=false,notice=null)}
-        work.execute {
+        try { work.execute {
             try {block()}
             catch(e:Throwable) {
                 if(e is OutOfMemoryError) closeEngine()
                 message(explain(e))
             } finally {
-                if(releaseOnFinish) closeEngine()
-                data.update {it.copy(stage=Stage.IDLE,loading=null,stopping=false,memory=app.memory())}
+                try {if(releaseOnFinish) closeEngine()}
+                finally {idle()}
             }
-        }
+        }} catch(_:java.util.concurrent.RejectedExecutionException) {idle()}
+    }
+
+    private fun idle() {
+        // Resource accounting can fail under the very pressure that caused a
+        // cleanup. Never keep the UI/engine admission gate busy because of it.
+        val memory=runCatching {app.memory()}.getOrDefault(data.value.memory)
+        data.update {it.copy(stage=Stage.IDLE,loading=null,stopping=false,memory=memory)}
     }
 
     fun importFiles(uris:List<Uri>) {
@@ -196,14 +203,20 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
             data.update {it.copy(catalog=next)}
         }
     }
-    private fun closeEngine() {
+    @Synchronized private fun closeEngine() {
         lan.stop()
         val old=engine
         engine=0L
-        if(old!=0L) Native.close(old)
-        data.update {it.copy(loaded=null,backend="",activeCache=0,allocation=null)}
+        try {if(old!=0L) Native.close(old)}
+        finally {data.update {it.copy(loaded=null,backend="",activeCache=0,allocation=null)}}
     }
-    fun unload()=submit(Stage.CLOSING){closeEngine()}
+    @Synchronized fun unload() {
+        // Explicit unload invalidates queued clients immediately. The native
+        // session itself is destroyed only after its running operation unwinds.
+        lan.stop()
+        if(data.value.busy) {releaseOnFinish=true;stop();return}
+        submit(Stage.CLOSING){closeEngine()}
+    }
     fun load(model:Model) = submit(Stage.OPENING,model) {openEngine(data.value.catalog.firstOrNull{it.uri==model.uri} ?: model)}
 
     private fun openEngine(model:Model) {
@@ -214,6 +227,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         val now=app.memory()
         val plan=model.allocation(config,now)
         check(now.heat<PowerManager.THERMAL_STATUS_SEVERE) {"请等手机降温后再加载"}
+        check(plan.issue==null) {requireNotNull(plan.issue)}
         check(plan.storageFits) {"存储不足，KV 缓存最多需要 ${capacity(plan.storageBytes)}，请缩短上下文"}
         check(plan.fits) {
             "预计至少需要 ${gib(plan.base)}，当前安全预算 ${gib(plan.budget)}。请减小上下文或稍后重试。"
@@ -276,9 +290,16 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         data.update {it.copy(page=Page.CHAT,chat=Conversation(model=it.loaded?.uri.orEmpty()),draft="",metrics=null)}
         work.execute {
             if(engine!=0L) {
-                Native.reset(engine)
-                val actual=Native.backend(engine)
-                data.update {it.copy(backend=actual)}
+                try {
+                    Native.reset(engine)
+                    val actual=Native.backend(engine)
+                    data.update {it.copy(backend=actual)}
+                } catch(e:Throwable) {
+                    // Failed disk reset leaves no trustworthy prefix. Release the
+                    // session instead of keeping a loaded, possibly stale model.
+                    closeEngine()
+                    message("模型状态重置失败，已释放模型。"+explain(e))
+                }
             }
         }
     }
@@ -321,7 +342,10 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
     @Synchronized private fun acceptRemote(job:ApiCall) {
         val s=data.value
         if(!lan.owns(job.host) || job.cancelled) unavailable()
-        if(s.busy || remoteJob!=null) occupied()
+        if(s.busy || remoteJob!=null) {
+            remoteJob?.trace("reject_busy","source=studio stage=${s.stage}")
+            occupied(remoteJob?.busyDetail() ?: "手机本地任务（${s.stage.name}）尚未结束，请稍后重试。")
+        }
         val model=s.loaded ?: unavailable()
         if(engine==0L || model.apiName!=job.host.model) unavailable()
         val mem=app.memory()
@@ -333,7 +357,13 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         remoteJob=job
         data.update { it.copy(stage=Stage.LAN,processed=0,prompt=0,generated=0,
             stopping=false,speed=0.0,layer=0,generationStart=SystemClock.elapsedRealtime()) }
-        work.execute {runRemote(job,model,s.effective(model))}
+        try {work.execute {runRemote(job,model,s.effective(model))}}
+        catch(_:java.util.concurrent.RejectedExecutionException) {
+            remoteJob=null
+            idle()
+            job.done=true
+            unavailable()
+        }
     }
 
     @Synchronized private fun cancelRemote(job:ApiCall) {
@@ -344,6 +374,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         var wake:PowerManager.WakeLock?=null
         var reset=false
         try {
+            job.trace("preparing")
             if(abort || job.cancelled || !lan.owns(job.host)) unavailable()
             wake=thermal.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"StellaLink:LanInference").apply {
                 setReferenceCounted(false)
@@ -366,7 +397,8 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                 limit,request.temperature ?: config.temperature,request.seed,request.topP
             ) {chunk,processed,total,count,speed,layer->
                 if(job.cancelled || abort) return@generate false
-                job.started=true
+                if(!job.started) {job.started=true;job.trace("started")}
+                job.processed=processed;job.total=total;job.generated=count
                 val now=SystemClock.elapsedRealtime()
                 if(now-checked>=700) {
                     checked=now
@@ -410,12 +442,22 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
             }
             runCatching { if(wake?.isHeld==true) wake.release() }
             synchronized(this) {
-                if(releaseOnFinish) closeEngine()
-                remoteJob=null
-                data.update {it.copy(stage=Stage.IDLE,stopping=false,processed=0,prompt=0,
-                    generated=0,speed=0.0,layer=0,memory=app.memory(),notice=interrupted ?: it.notice)}
-                job.done=true
+                try {
+                    if(releaseOnFinish) runCatching {closeEngine()}.onFailure {
+                        job.failure=ApiFault(500,"cleanup_failed","模型释放失败，请在手机上重新加载。")
+                    }
+                } finally {
+                    if(remoteJob===job) remoteJob=null
+                    try {
+                        idle()
+                        data.update {it.copy(processed=0,prompt=0,generated=0,speed=0.0,layer=0,
+                            notice=interrupted ?: it.notice)}
+                    } finally {job.done=true}
+                }
             }
+            job.trace("finished",job.failure?.let {"code=${it.code}"} ?: "code=ok")
+            // Outside Studio's monitor: the FIFO can reserve the next engine job.
+            job.host.finish(job)
         }
     }
 

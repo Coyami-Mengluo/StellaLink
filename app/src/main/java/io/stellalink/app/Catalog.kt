@@ -99,7 +99,7 @@ import androidx.compose.ui.unit.sp
                         StarButton("去对话",Modifier.weight(1f)){studio.navigate(Page.CHAT)}
                     } else {
                         val canLoad=state.loaded!=null || plan.fits
-                        Hint(if(canLoad)"预计占用约 ${gib(plan.needed)}" else if(!plan.storageFits) "存储不足，请调低上下文"
+                        Hint(plan.issue ?: if(canLoad)"预计占用约 ${gib(plan.needed)}" else if(!plan.storageFits) "存储不足，请调低上下文"
                             else "内存紧张，至少需要 ${gib(plan.base)}",
                             modifier=Modifier.weight(1f),color=if(canLoad) palette.onSurfaceVariant else palette.error)
                         StarButton(if(loading)"加载中" else if(state.loaded!=null) "切换" else "加载",

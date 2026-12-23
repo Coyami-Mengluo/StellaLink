@@ -114,7 +114,10 @@ def main() -> int:
     parser.add_argument("--isolated", action="store_true", help="Use the disposable .tooltest fixture package")
     parser.add_argument("--complex", action="store_true", help="Send the deep, multi-tool Agent schema and nested extensions")
     parser.add_argument("--qwen4", action="store_true", help="Explicitly load the handset's Qwen4-35B-A3B UD-IQ1_M fixture")
+    parser.add_argument("--qwen4-storage", action="store_true", help="Require Qwen4 native K/V and QSA storage in the isolated fixture")
     args = parser.parse_args()
+    if args.qwen4_storage and not (args.qwen4 and args.isolated):
+        parser.error("--qwen4-storage requires --qwen4 --isolated")
     package = "io.stellalink.app" + (".tooltest" if args.isolated else "")
     cmd = [args.adb, "-d", "shell", "am", "instrument", "-w", "-r", "-e", "class",
            "io.stellalink.app.LanPhoneTest#pairedAgentClient", "-e", "paired_agent", "yes"]
@@ -122,6 +125,8 @@ def main() -> int:
         cmd += ["-e", "tool_fixture", "yes"]
     if args.qwen4:
         cmd += ["-e", "agent_qwen4", "yes"]
+    if args.qwen4_storage:
+        cmd += ["-e", "qwen4_storage", "yes"]
     cmd += [package + ".test/androidx.test.runner.AndroidJUnitRunner"]
     connected = verified = False
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:

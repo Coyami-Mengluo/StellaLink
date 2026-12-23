@@ -1,6 +1,7 @@
 package io.stellalink.app
 
 import android.os.SystemClock
+import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.EOFException
@@ -10,9 +11,29 @@ import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.CountDownLatch
 import javax.net.ssl.SSLSocket
 
 internal class ApiCall(val host:LanHost,val request:ApiChat) {
+    val admission=CountDownLatch(1)
+    @Volatile var admitted=false
+    @Volatile var admissionFailure:ApiFault?=null
+    @Volatile var transport:Socket?=null
+    private val number=sequence.incrementAndGet()
+    private val acceptedAt=SystemClock.elapsedRealtime()
+    @Volatile var processed=0
+    @Volatile var total=0
+    @Volatile var generated=0
+    // Diagnostics deliberately exclude prompts, tool names/arguments, credentials,
+    // model paths and peer addresses. IDs are process-local, not user identifiers.
+    fun trace(event:String,detail:String="") {
+        Log.i("StellaLinkLAN","request=$number event=$event elapsed_ms=${SystemClock.elapsedRealtime()-acceptedAt}"+
+            " done=$done cancelled=$cancelled progress=$processed/$total generated=$generated $detail")
+    }
+    fun busyDetail()="先前 API 请求仍在"+(if(cancelled) "取消并清理" else if(!started) "准备输入" else
+        if(total>processed) "处理输入（$processed/$total token）" else "生成回复")+"，请稍后重试。"
+    private companion object {val sequence=AtomicLong()}
     val chunks=ArrayBlockingQueue<String>(256)
     @Volatile var cancelled=false
     @Volatile var started=false
@@ -158,7 +179,19 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
     }
 
     private fun stream(job:ApiCall) {
-        server.acceptJob(job)
+        job.transport=socket
+        // Body has been read exactly to Content-Length. A subsequent read is
+        // blocked on a live HTTP client; EOF/IO failure is a real disconnect.
+        socket.soTimeout=0
+        server.watchDisconnect(job,input)
+        // Cover every allocation after admission, including parser setup.
+        try {server.acceptJob(job);streamAccepted(job)}
+        finally {
+            if(!job.done) server.cancelJob(job)
+            server.finish(job)
+        }
+    }
+    private fun streamAccepted(job:ApiCall) {
         val request=job.request
         val answer=ApiAnswer(server.model)
         val text=StringBuilder()
@@ -183,12 +216,11 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             }
         }).also {parser=it}
         try {
-            // Catch disconnects during a long prefill, also for non-streaming clients.
-            socket.soTimeout=0
-            server.watchDisconnect(job,input)
             while(true) {
                 if(job.cancelled || server.closed) return
-                job.failure?.let {throw it}
+                // The native reset/cleanup must finish before a retryable terminal
+                // error is visible. In-flight failures are not yet engine completion.
+                if(job.done) job.failure?.let {throw it}
                 if(job.started && request.streaming) openEvents()
                 val next=job.chunks.poll(160,TimeUnit.MILLISECONDS)
                 if(next!=null) {
@@ -206,6 +238,10 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
             val calls=output().calls
             request.tools.verify(calls)
             val reason=if(calls.isNotEmpty()) "tool_calls" else if(stats.eos || stats.stopped || job.match) "stop" else "length"
+            // An Agent may send the next tool round immediately on finish_reason,
+            // before [DONE] or socket EOF. Do not retain the engine lease while
+            // writing the terminal response after inference and reset are done.
+            server.finish(job)
             if(request.streaming) {
                 openEvents()
                 event(answer.message(finish=reason,report=request.usage))
@@ -215,8 +251,7 @@ internal class LanHttp(private val server:LanHost,private val socket:Socket) {
                 finish=reason,stats=stats,stream=false,calls=calls))
             server.completed(socket.inetAddress!=socket.localAddress)
         } finally {
-            if(!job.done) server.cancelJob(job)
-            server.finish(job)
+            if(job.done) server.finish(job)
         }
     }
 }

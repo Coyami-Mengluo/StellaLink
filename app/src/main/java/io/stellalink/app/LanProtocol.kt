@@ -25,7 +25,7 @@ internal class ApiFault(val status:Int,val code:String,override val message:Stri
 }
 
 internal fun invalid(reason:String):Nothing=throw ApiFault(400,"invalid_request",reason)
-internal fun occupied():Nothing=throw ApiFault(429,"engine_busy","手机正在处理另一个任务，请稍后重试。")
+internal fun occupied(reason:String="手机正在处理另一个任务，请稍后重试。"):Nothing=throw ApiFault(429,"engine_busy",reason)
 internal fun unavailable():Nothing=throw ApiFault(503,"unavailable","局域网服务或当前模型不可用。")
 
 internal const val MAX_JSON_DEPTH=64

@@ -28,6 +28,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLServerSocket
@@ -121,7 +122,8 @@ internal class LocalLink(val network:Network,val address:Inet4Address,val prefix
     }
 }
 
-internal class LanHost(private val owner:LanAccess,val model:String,private val port:Int,private val tls:Boolean) {
+internal class LanHost(private val owner:LanAccess,val model:String,private val port:Int,private val tls:Boolean,
+    private val queueTimeoutMs:Long=60_000) {
     val id=UUID.randomUUID().toString()
     val created=System.currentTimeMillis()/1000
     private val done=AtomicBoolean()
@@ -129,7 +131,7 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
     private val begun=AtomicBoolean()
     private val cm=owner.app.getSystemService(ConnectivityManager::class.java)
     private val timer=ScheduledThreadPoolExecutor(1).apply {removeOnCancelPolicy=true}
-    private val workers=ThreadPoolExecutor(0,5,20,TimeUnit.SECONDS,SynchronousQueue())
+    private val workers=ThreadPoolExecutor(0,8,20,TimeUnit.SECONDS,SynchronousQueue())
     private val clients=ConcurrentHashMap.newKeySet<Socket>()
     private val secretBytes=ByteArray(32).also { SecureRandom().nextBytes(it) }
     @Volatile var authority=""
@@ -140,30 +142,100 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
     @Volatile private var observer:ConnectivityManager.NetworkCallback?=null
     @Volatile private var stopService:(()->Unit)?=null
     private val active=AtomicReference<ApiCall?>(null)
+    private val gate=Any()
+    private val waiting=ArrayDeque<ApiCall>()
+    private val waitingTimers=HashMap<ApiCall,ScheduledFuture<*>>()
+    internal val queuedCount get()=synchronized(gate) {waiting.size}
 
     fun secret()="sk-sl-"+Base64.encodeToString(secretBytes,Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
     fun authenticate(supplied:String)=!closed &&
         MessageDigest.isEqual(secret().toByteArray(),supplied.toByteArray())
     fun deadline(client:Socket,seconds:Long)=timer.schedule(
-        Runnable {runCatching { client.close() }},seconds,TimeUnit.SECONDS)
+        Runnable {
+            // Conscrypt close can block behind a writer. Never let that block the
+            // FIFO's independent 60-second admission timers on this scheduler.
+            thread(name="StellaLink-timeout",isDaemon=true) {runCatching {client.close()}}
+        },seconds,TimeUnit.SECONDS)
 
     fun acceptJob(call:ApiCall) {
-        if(!active.compareAndSet(null,call)) occupied()
+        var start=false
+        synchronized(gate) {
+            if(closed || call.cancelled) unavailable()
+            if(active.get()==null) {active.set(call);start=true}
+            else {
+                if(waiting.size>=4) {
+                    call.trace("reject_busy","source=queue_full waiting=4")
+                    occupied("等待队列已满（最多 4 个请求），请稍后重试。")
+                }
+                waiting.addLast(call)
+                waitingTimers[call]=timer.schedule({expire(call)},queueTimeoutMs,TimeUnit.MILLISECONDS)
+                call.trace("queued","waiting=${waiting.size}")
+            }
+        }
+        if(start) dispatch(call)
+        try {call.admission.await()}
+        catch(_:InterruptedException) {cancelJob(call);Thread.currentThread().interrupt();unavailable()}
+        call.admissionFailure?.let {throw it}
+        if(!call.admitted || call.cancelled || closed) unavailable()
+    }
+
+    // No gate monitor is held across Studio callbacks or socket writes.
+    private fun dispatch(call:ApiCall) {
         try {
-            if(closed) unavailable()
+            if(closed || call.cancelled) unavailable()
             owner.accept(call)
+            call.admitted=true
+            call.trace("accepted")
         } catch(e:Throwable) {
-            active.compareAndSet(call,null)
-            throw e
+            call.admissionFailure=if(e is ApiFault) e else ApiFault(503,"unavailable","无法开始请求，请稍后重试。")
+            call.done=true
+            call.trace("rejected",if(e is ApiFault) "code=${e.code}" else "code=admission_failure")
+        } finally {
+            call.admission.countDown()
+            if(call.done) finish(call)
+            else if(call.cancelled || closed) cancelJob(call)
+        }
+    }
+    private fun expire(call:ApiCall) {
+        synchronized(gate) {
+            if(!waiting.remove(call)) return
+            waitingTimers.remove(call)
+            call.admissionFailure=ApiFault(429,"engine_busy","排队等待超过 60 秒，请稍后重试。")
+            call.done=true
+            call.admission.countDown()
+            call.trace("queue_timeout")
         }
     }
     fun cancelJob(call:ApiCall) {
-        if(!call.done && active.get()===call) {
+        var running=false
+        synchronized(gate) {
+            if(call.done) return
             call.cancelled=true
-            owner.cancel(call)
+            if(waiting.remove(call)) {
+                waitingTimers.remove(call)?.cancel(false)
+                call.admissionFailure=ApiFault(503,"unavailable","客户端已断开，排队请求已移除。")
+                call.done=true
+                call.admission.countDown()
+                call.trace("queue_disconnected")
+            } else running=active.get()===call && call.admitted
         }
+        if(running) {call.trace("cancel");owner.cancel(call)}
     }
-    fun finish(call:ApiCall) {active.compareAndSet(call,null)}
+    fun finish(call:ApiCall) {
+        var next:ApiCall?=null
+        synchronized(gate) {
+            // A disconnected HTTP worker must not release a still-running native
+            // request. Native completion/reset calls finish again to hand off.
+            if(!call.done || !active.compareAndSet(call,null)) return
+            call.trace("released")
+            if(!closed && waiting.isNotEmpty()) {
+                next=waiting.removeFirst()
+                waitingTimers.remove(next)?.cancel(false)
+                active.set(next)
+            }
+        }
+        next?.let {dispatch(it)}
+    }
     fun completed(external:Boolean)=owner.completed(this,external)
     fun watchDisconnect(call:ApiCall,input:InputStream) {
         thread(name="StellaLink-peer",isDaemon=true) {
@@ -261,17 +333,34 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
 
     fun close(error:String?=null) {
         if(!done.compareAndSet(false,true)) return
+        val queuedSockets=synchronized(gate) {
+            (waiting.mapNotNull {it.transport}+listOfNotNull(active.get()?.takeUnless{it.admitted}?.transport)).toSet().also {
+                waiting.forEach {call->
+                    waitingTimers.remove(call)?.cancel(false)
+                    call.admissionFailure=ApiFault(503,"unavailable","局域网服务已关闭，排队请求未执行。")
+                    call.done=true
+                    call.admission.countDown()
+                    call.trace("queue_closed")
+                }
+                waiting.clear()
+            }
+        }
         active.get()?.let {cancelJob(it)}
         secretBytes.fill(0)
         LanService.live.compareAndSet(this,null)
         owner.ended(this,error)
         stopService?.invoke()
         runCatching {listener?.close()}
-        timer.shutdownNow()
-        workers.shutdownNow()
+        workers.shutdown()
         // Conscrypt close can wait on a peer. Keep it off the UI and callback threads.
         thread(name="StellaLink-close",isDaemon=true) {
+            clients.filterNot {it in queuedSockets}.forEach {runCatching{it.close()}}
+            // Queued workers are awake and can send their standard 503 response.
+            // Bound graceful shutdown, including clients that refuse to read it.
+            runCatching {workers.awaitTermination(2,TimeUnit.SECONDS)}
             clients.forEach {runCatching{it.close()}}
+            timer.shutdownNow()
+            workers.shutdownNow()
         }
     }
 }

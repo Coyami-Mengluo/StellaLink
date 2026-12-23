@@ -175,12 +175,17 @@ import java.util.Locale
                 Heading("KV 缓存")
                 Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     for(mode in KvMode.entries) FilterChip(kv==mode,{kv=mode},
-                        enabled=model?.qwen4!=true || mode==KvMode.RAM,label={Text(mode.label)})
+                        enabled=model?.qwen4!=true || model.qwen4StorageReady || mode==KvMode.RAM,label={Text(mode.label)})
                 }
-                Hint(if(model?.qwen4==true) "Qwen4 \u5f53\u524d\u81ea\u7814 CPU \u8def\u5f84\u4ec5\u652f\u6301\u5185\u5b58 KV\u3002\u4e0d\u4f1a\u4f7f\u7528\u624b\u673a\u5b58\u50a8\u6269\u5c55\u4e0a\u4e0b\u6587\uff0c\u8d85\u51fa\u5185\u5b58\u9884\u7b97\u65f6\u8bf7\u7f29\u77ed\u4e0a\u4e0b\u6587\u3002" else when(kv) {
+                Hint(if(model?.qwen4==true && !model.qwen4StorageReady) "Qwen4 索引待更新，当前不能加载；请等待检查或重新导入原文件。"
+                else if(model?.qwen4==true) when(kv) {
+                    KvMode.AUTO -> "Qwen4 会在完整 KV 放不进内存时使用存储。权重始终从原文件按需读取。"
+                    KvMode.RAM -> "Qwen4 的 K/V 与 QSA 索引使用内存；超出预算时请缩短上下文或选择内存 + 存储。"
+                    KvMode.STORAGE -> "Qwen4 的 K/V 和压缩 QSA 索引写入会话私有临时文件，固定状态和读写工作区仍在内存。可能更慢；释放模型后回收。"
+                } else when(kv) {
                     KvMode.AUTO -> "内存放不下完整 KV 缓存时，使用手机存储。"
-                    KvMode.RAM -> "KV 缓存只用内存。超过预算时需要缩短上下文。"
-                    KvMode.STORAGE -> "用手机存储保留 KV，按需读回内存。长文本会增加读写和耗时，释放模型后回收空间。"
+                    KvMode.RAM -> "KV 缓存只用内存。超出预算时需要缩短上下文。"
+                    KvMode.STORAGE -> "用手机存储保存 KV，保留计算工作区在内存。长文本会增加读写和耗时，释放模型后回收空间。"
                 })
             }
             if(gpu.fullGpu) {
@@ -228,7 +233,8 @@ import java.util.Locale
                 else -> "GPU 按需分配 KV，最多 ${plan.gpuContext} 个位置"
             })
             if(model.moe) Hint("专家缓存预算 ${plan.cacheMiB} MiB  ·  加载时按可用内存调整")
-            if(!plan.storageFits) Hint("存储空间不足，请减小上下文。",color=palette.error)
+            if(plan.issue!=null) Hint(plan.issue,color=palette.error)
+            else if(!plan.storageFits) Hint("存储空间不足，请减小上下文。",color=palette.error)
             else if(!plan.fits) Hint("超出预计内存预算，请选择存储辅助或减小上下文。",color=palette.error)
         }
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp),
@@ -238,7 +244,7 @@ import java.util.Locale
                 val reset=Config()
                 context=reset.context.toString();output=reset.limit.toString()
                 cpu=reset.threads.toString();cache=reset.cacheMiB.toString()
-                gpu=reset.gpu;gpuLimit=reset.gpuKvLimit.toString();temp=reset.temperature;think=reset.thinking;kv=if(model?.qwen4==true) KvMode.RAM else reset.kvMode;dotOnly=reset.dotOnly
+                gpu=reset.gpu;gpuLimit=reset.gpuKvLimit.toString();temp=reset.temperature;think=reset.thinking;kv=reset.kvMode;dotOnly=reset.dotOnly
             }) {Text("恢复默认")}
             StarButton("应用设置",Modifier.weight(1f),enabled=valid && !state.busy) {
                 if(model==null) studio.settings(c) else studio.profile(model,c)
