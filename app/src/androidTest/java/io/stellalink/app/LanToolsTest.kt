@@ -9,6 +9,25 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LanToolsTest {
+    @Test fun qwen4FullOfficialPromptBoundaries() {
+        val assets=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
+        val fixture=assets.open("qwen4-template-parts.json").bufferedReader().use{JSONObject(it.readText())}
+        val cases=fixture.getJSONArray("cases")
+        for(i in 0 until cases.length()) {
+            val item=cases.getJSONObject(i)
+            val request=parse(item.getJSONObject("request"))
+            val prompt=ChatTemplate.forApi(model(ChatKind.QWEN,12),request)
+            val expected=item.getJSONArray("boundaries")
+            assertArrayEquals("Official full-template ordinary bytes case $i",
+                android.util.Base64.decode(item.getString("bytes_base64"),android.util.Base64.DEFAULT),prompt.bytes)
+            assertArrayEquals("Official full-template control/regex cuts case $i",
+                IntArray(expected.length()){expected.getInt(it)},prompt.boundaries)
+        }
+        // Other families retain the prior flattened text-array compatibility.
+        val request=parse(cases.getJSONObject(1).getJSONObject("request"))
+        assertEquals("weather",request.system)
+        assertTrue(request.turns.first().text.startsWith("weather"))
+    }
     @Test fun qwen4UnicodePretokenizationGolden() {
         val assets=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
         val fixture=assets.open("qwen4-pretokenizer.json").bufferedReader().use{JSONObject(it.readText())}
@@ -225,6 +244,15 @@ class LanToolsTest {
         val numericString=raw.replace("北京","123")
         assertEquals("123",JSONObject(output(numericString,ToolFormat.QWEN35,parse(nullable).tools).second.single().arguments).get("city"))
         assertTrue(JSONObject(output(raw.replace("北京","null"),ToolFormat.QWEN35,parse(nullable).tools).second.single().arguments).isNull("city"))
+    }
+
+    @Test fun xmlLiteralEndMarkerSafelyRemainsText() {
+        val raw="<tool_call>\n<function=weather>\n<parameter=city>\nA</tool_call>B\n</parameter>\n</function>\n</tool_call>"
+        for(format in listOf(ToolFormat.QWEN35,ToolFormat.QWEN4)) for(step in 1..raw.length) {
+            val (text,calls)=output(raw,format,step=step)
+            assertEquals(raw,text)
+            assertTrue(calls.isEmpty())
+        }
     }
 
     @Test fun deepDsmlAndLlamaJson() {

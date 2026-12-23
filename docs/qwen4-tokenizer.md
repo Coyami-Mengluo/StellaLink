@@ -12,4 +12,8 @@
 
 在同一真实 Android 手机上，600 例 Unicode 正则切段与 Python regex 黄金夹具逐段一致；并行保留官方完整消息模板、旧 400 复现、新边界与其他家族工具解析，共 14 个仪器测试通过。Android 默认使用 Unicode 字符类，不传其不支持的 Java SE `UNICODE_CHARACTER_CLASS` 标志。生产预分词逐段写出并使用紧凑 IntArray，避免一次建立大型子串列表。
 
-以上是分词组件验证，不等于整模推理或 Agent 端到端通过。最终发布还需自研 Qwen4 模型算子与原生 OpenAI JSON/SSE 闭环测试。
+2026-12-24 追加完整官方消息编码链路验证：`tools/qwen4_template_golden.py` 先核对参考编码器 SHA-256，再从其 `EncodeSegment` 生成 3 份完整 prompt。包括 system/user/assistant/tool 的多段 `content[]`、历史工具调用与普通正文中的字面控制标记。Android 模板的 UTF-8 字节和每个普通/控制边界与官方夹具完全一致；同一手机的自研 C++ 分词器逐一匹配全部 **654 个 token ID**。这是在先前 601 例基础上的追加验证，不用平铺后重新分词来替代官方分段。
+
+Qwen4 保留每个文本 content part 的边界，例如 `"we"` + `"ather"` 与单串 `"weather"` 的词元不同；助手历史仅裁剪最外侧空白，内部片段与空白仍保留。其它模型继续使用原有文本拼接逻辑。
+
+以上是分词组件验证，完整模型与 Agent 端到端结果另见 [真机记录](phone.md) 和 [自研 Qwen4 数值验证](qwen4-native.md)。

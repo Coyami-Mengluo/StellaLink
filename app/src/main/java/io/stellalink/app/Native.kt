@@ -69,7 +69,7 @@ internal object ChatTemplate {
     }
 
     fun forApi(model:Model,request:ApiChat):Prompt {
-        if(model.archCode==12) return Qwen4Prompt.encode(request.messages,request.systemMessages,false,request.tools)
+        if(model.archCode==12) return Qwen4Prompt.encode(request.messages,request.systemMessages,false,request.tools,request.systemParts)
         if(request.tools.definitions.isEmpty() && request.messages.none{it.calls.isNotEmpty() || it.role=="tool"})
             return forModel(model,request.turns,false,request.system)
         val prepared=ToolPrompt.prepare(request,model.toolFormat())

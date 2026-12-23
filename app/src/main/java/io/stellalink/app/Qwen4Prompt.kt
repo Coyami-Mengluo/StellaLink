@@ -39,7 +39,7 @@ internal object Qwen4Prompt {
     }
     internal fun parts(value:String)=buildList{eachPart(value){add(it)}}
     fun encode(messages:List<ApiMessage>,systems:List<String>,thinking:Boolean,
-               tools:ToolPolicy=ToolPolicy.NONE):Prompt {
+               tools:ToolPolicy=ToolPolicy.NONE,systemParts:List<List<String>>?=null):Prompt {
         require(messages.isNotEmpty() && messages.last().role!="assistant") {"需要用户消息或工具结果"}
         val bytes=ByteArrayOutputStream()
         val cuts=Cuts()
@@ -55,6 +55,16 @@ internal object Qwen4Prompt {
         fun start(role:String) {control(-1);plain(role+"\n")}
         fun end() {control(-2);plain("\n")}
         fun toolBody(body:String) {control(-7);plain("\n");plain(body);control(-8)}
+        // The official encoder tokenizes text content parts independently. Keep
+        // those boundaries even when their concatenation forms a different word.
+        fun content(message:ApiMessage,trim:Boolean=false) {
+            val parts=message.textParts.toMutableList()
+            if(trim) {
+                for(i in parts.indices) {parts[i]=parts[i].trimStart();if(parts[i].isNotEmpty()) break}
+                for(i in parts.indices.reversed()) {parts[i]=parts[i].trimEnd();if(parts[i].isNotEmpty()) break}
+            }
+            parts.forEach(::plain)
+        }
         start("system")
         plain("Reasoning effort is set to "+(if(thinking) "high" else "off")+".")
         if(tools.enabled) {
@@ -71,7 +81,9 @@ internal object Qwen4Prompt {
         }
         end()
         // Do not fold user-provided system messages into Qwen4's first reasoning/tools message.
-        systems.forEach {start("system");plain(it);end()}
+        systems.forEachIndexed {i,text->
+            start("system");(systemParts?.getOrNull(i) ?: listOf(text)).forEach(::plain);end()
+        }
         val policy=buildString {
             if(tools.enabled) {
                 if(tools.required) append("For this response you MUST call ").append(tools.selected ?: "at least one available function")
@@ -86,7 +98,7 @@ internal object Qwen4Prompt {
             when(message.role) {
                 "assistant" -> {
                     control(-3);control(-4)
-                    plain(message.text.trim())
+                    content(message,trim=true)
                     message.calls.forEach {call->
                         val args=parseBody(call.arguments.toByteArray())
                         val body=buildString {
@@ -103,8 +115,8 @@ internal object Qwen4Prompt {
                         toolBody(body) // no separator between consecutive calls
                     }
                 }
-                "tool" -> {plain(message.text);plain("\n")}
-                else -> plain(message.text)
+                "tool" -> {content(message);plain("\n")}
+                else -> content(message)
             }
             end()
         }

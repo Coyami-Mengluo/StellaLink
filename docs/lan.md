@@ -131,6 +131,10 @@ OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需
 
 复杂 Agent 兼容回归夹具位于 `app/src/androidTest/assets/agent-complex-request.json`：3 个工具、34 层 JSON，含组合 schema、引用、strict 和 cache_control 等扩展。这是代表性合成请求，不是某个用户的私有对话或客户端抓包。可用 `tools/lan_agent_probe.py --complex` 通过真实 OpenAI SDK 验证 JSON/SSE 两轮调用，方法与设备限制见 phone.md。
 
+Qwen4 保留文本 `content[]` 各片段的官方分词边界，包含 system、assistant 和 tool 历史；其它模型维持既有的纯文本拼接行为。Qwen3.5 / Qwen4 的 XML 工具输出若在参数值内包含字面 `</tool_call>` 等结束标记，当前文本流接口无法无损区分它与结构边界，可能安全退回普通文本；required 请求此时会失败，而非执行不完整调用。不要将任意含保留分隔符的参数值视为已经验证兼容。
+
+复杂 Agent 真机夹具验证的是深层多工具 **Schema 载荷**、扩展字段和两轮闭环；模型实际返回的是 `city` 字符串参数，并非对每一种嵌套参数值或外部 Agent 框架的完整测试。
+
 ### 最小 Python 闭环
 
 安装 openai、httpx，准备本次手机导出的公有证书。工具只返回本机固定演示数据，不查询真实天气、不执行模型生成的代码。

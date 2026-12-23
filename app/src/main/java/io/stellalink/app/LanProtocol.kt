@@ -86,7 +86,7 @@ internal class ApiChat private constructor(
     val turns:List<Turn>,val system:String,val streaming:Boolean,val usage:Boolean,
     val requestedLimit:Int?,val temperature:Float?,val topP:Float,val seed:Int,
     val stop:List<String>,val messages:List<ApiMessage>,val tools:ToolPolicy,
-    val systemMessages:List<String>
+    val systemMessages:List<String>,val systemParts:List<List<String>>
 ) {
     companion object {
         fun parse(bytes:ByteArray,model:String):ApiChat {
@@ -104,15 +104,15 @@ internal class ApiChat private constructor(
                 if(v<min || v>Int.MAX_VALUE || v.toInt().toDouble()!=v) invalid(key+" 超出整数范围。")
                 return v.toInt()
             }
-            fun text(m:JSONObject):String {
+            fun text(m:JSONObject):List<String> {
                 val content=m.opt("content")
-                if(content is String) return content
+                if(content is String) return listOf(content)
                 if(content !is JSONArray) invalid("消息应包含文本。")
-                return buildString {
+                return buildList {
                     for(i in 0 until content.length()) {
                         val piece=content.optJSONObject(i) ?: invalid("只支持纯文本消息。")
                         if(piece.opt("type")!="text") invalid("只支持纯文本消息。")
-                        append(piece.opt("text") as? String ?: invalid("text 需要字符串。"))
+                        add(piece.opt("text") as? String ?: invalid("text 需要字符串。"))
                     }
                 }
             }
@@ -130,6 +130,7 @@ internal class ApiChat private constructor(
             val roles=ArrayList<Turn>()
             val history=ArrayList<ApiMessage>()
             val system=ArrayList<String>()
+            val systemParts=ArrayList<List<String>>()
             val ids=HashSet<String>()
             val pending=linkedMapOf<String,ApiToolCall>()
             val replies=HashMap<String,ApiMessage>()
@@ -141,22 +142,23 @@ internal class ApiChat private constructor(
                 if(role!="tool" && !m.isNull("tool_call_id")) invalid("只有 tool 消息可包含 tool_call_id。")
                 if(pending.isNotEmpty() && role!="tool") invalid("必须先提供所有 tool_calls 的工具结果。")
                 val calls=if(role=="assistant") parseHistoryCalls(m,ids) else emptyList()
-                val content=if(role=="assistant" && calls.isNotEmpty() && m.isNull("content")) "" else text(m)
+                val parts=if(role=="assistant" && calls.isNotEmpty() && m.isNull("content")) emptyList() else text(m)
+                val content=parts.joinToString("")
                 when(m.opt("role")) {
                     "system","developer" -> {
                         if(roles.isNotEmpty()) invalid("系统指令须放在消息开头。")
-                        if(content.isNotBlank()) system+=content
+                        if(content.isNotBlank()) {system+=content;systemParts+=parts}
                     }
                     "user","assistant" -> {
                         if(content.isBlank() && calls.isEmpty()) invalid("消息不能为空。")
                         roles+=Turn(m.opt("role")=="user",content)
-                        history+=ApiMessage(role,content,calls)
+                        history+=ApiMessage(role,content,calls,textParts=parts)
                         calls.forEach{pending[it.id]=it}
                     }
                     "tool" -> {
                         val id=m.opt("tool_call_id") as? String ?: invalid("tool 消息需要 tool_call_id。")
                         if(id !in pending || replies.containsKey(id)) invalid("tool_call_id 未关联待处理调用或结果重复。")
-                        replies[id]=ApiMessage(role,content,toolCallId=id)
+                        replies[id]=ApiMessage(role,content,toolCallId=id,textParts=parts)
                         if(replies.size==pending.size) {
                             // Qwen templates associate responses by order, not by an ID in the prompt.
                             pending.keys.forEach {history+=requireNotNull(replies[it])}
@@ -185,7 +187,7 @@ internal class ApiChat private constructor(
             }
             if(stop.size>4 || stop.any{it.length !in 1..256}) invalid("最多 4 个停止词，每个 1 至 256 个字符。")
             return ApiChat(roles,system.joinToString("\n\n"),stream,options?.flag("include_usage")==true,
-                a ?: b,temp?.toFloat(),p.toFloat(),integer("seed",Int.MIN_VALUE) ?: Random.nextInt(),stop,history,tools,system)
+                a ?: b,temp?.toFloat(),p.toFloat(),integer("seed",Int.MIN_VALUE) ?: Random.nextInt(),stop,history,tools,system,systemParts)
         }
     }
 }

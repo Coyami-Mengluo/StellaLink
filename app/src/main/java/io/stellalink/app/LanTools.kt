@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.util.UUID
 
 internal data class ApiMessage(val role:String,val text:String,val calls:List<ApiToolCall> = emptyList(),
-                              val toolCallId:String?=null)
+                              val toolCallId:String?=null,val textParts:List<String> = listOf(text))
 internal data class ApiToolCall(val id:String,val name:String,val arguments:String) {
     fun json()=JSONObject().put("id",id).put("type","function")
         .put("function",JSONObject().put("name",name).put("arguments",arguments))
