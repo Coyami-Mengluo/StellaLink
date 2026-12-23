@@ -90,7 +90,8 @@ fun Config.forModel(model:Model):Config {
     val conservative=model.deep && model.custom==null
     return copy(context=tokens,limit=limit.coerceAtMost(tokens),
         thinking=thinking && model.thoughtControl && !conservative,
-        gpu=if(conservative || model.pathIssue(gpu)!=null) 0 else gpu)
+        gpu=if(conservative || model.pathIssue(gpu)!=null) 0 else gpu,
+        kvMode=if(model.qwen4) KvMode.RAM else kvMode)
 }
 
 data class Turn(val user: Boolean,val text: String,val note: String = "",val thinking:Boolean=false)
@@ -146,6 +147,14 @@ data class Allocation(val base: Long,val cacheMiB: Int,val budget: Long,
 
 fun Model.allocation(settings: Config,memory: Memory): Allocation {
     val config=settings.forModel(this)
+    if(qwen4) {
+        // Native HC/GDN state and QSA pools use RAM. PLE is a read-only lazy lookup,
+        // not a materialized tensor; the existing expert cache remains bounded.
+        val base=shared+recurrentBytes+perToken*config.context+8*slice+384*MiB
+        val free=((memory.usable-base)/MiB).coerceIn(0L,Int.MAX_VALUE.toLong()).toInt()
+        val cache=minOf(if(config.cacheMiB<0) free else config.cacheMiB,free)
+        return Allocation(base,cache,memory.usable)
+    }
     if(config.gpu.fullGpu) {
         // Weight bytes, one extra layer during growth, at most 16 × 32
         // query heads of FP32 scores, staging and command storage.

@@ -11,6 +11,7 @@ internal data class ModelPreview(val architecture:String,val context:Long?) {
         return header+"\n"+when(architecture) {
             "qwen3","qwen3moe","qwen2","qwen2moe","qwen35","qwen35moe","llama","phi3","gemma","gemma2","gemma3" ->
                 "可识别此架构。需要检查完整索引才能确认量化和层布局。"
+            "qwen4exp" -> "Qwen4 自研 CPU 路径；需完整索引验证量化和张量布局，仅 MTP 辅助文件不能单独推理。"
             "deepseek41" -> "目前仅适配 1214 的 UD-IQ1_S 文本布局。"
             "" -> "请检查完整索引。"
             else -> "当前引擎未适配此架构，仍可保存文件。"

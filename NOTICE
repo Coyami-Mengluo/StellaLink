@@ -33,3 +33,12 @@ https://github.com/square/okio
 Model names identify compatibility. No checkpoint, model output, device
 identifier or signing key is part of the source distribution. Model files and
 associated data are subject to their respective upstream license terms.
+
+The self-developed Qwen4 CPU execution follows the published qwen4exp model
+specification and was checked against the MIT-licensed ggml-org/llama.cpp
+reference (962e7fd9a5a23501c02f6e3f36b02622f70566a3). The mathematical
+translation in engine/q4_*.cpp runs on StellaLink's own loader, quantization,
+thread pool, matrix kernels and expert cache. No llama.cpp/GGML runtime,
+submodule or inference library is linked or packaged. See the existing
+engine/third_party/LICENSE.ggml for the reference-source MIT notice.
+https://github.com/ggml-org/llama.cpp/blob/962e7fd9a5a23501c02f6e3f36b02622f70566a3/src/models/qwen4exp.cpp

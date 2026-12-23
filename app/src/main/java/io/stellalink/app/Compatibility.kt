@@ -3,8 +3,8 @@ package io.stellalink.app
 import org.json.JSONArray
 
 /** Numeric codes match gguf.h. The model's tensor mask is independent of its filename. */
-internal enum class ChatKind { QWEN, CHATML, LLAMA3, GEMMA, PHI, INST, ZEPHYR, PLAIN, DISTILL, DEEP }
-internal enum class SplitKind { QWEN, LLAMA, GPT, SPM, DEEP, SMOL }
+internal enum class ChatKind { QWEN, CHATML, LLAMA3, GEMMA, PHI, INST, ZEPHYR, PLAIN, DISTILL, DEEP, QWEN4 }
+internal enum class SplitKind { QWEN, LLAMA, GPT, SPM, DEEP, SMOL, QWEN4 }
 
 internal object Formats {
     private val types by lazy {
@@ -18,19 +18,21 @@ internal object Formats {
         name.takeIf { mask and (1L shl bit)!=0L }
     }
     private val arch=listOf("Qwen3","Qwen3 MoE","DeepSeek V4.1","Qwen2 / 2.5","Qwen2 MoE","Llama",
-        "Gemma","Gemma 2","Gemma 3","Phi 3","Qwen3.5","Qwen3.5 MoE")
+        "Gemma","Gemma 2","Gemma 3","Phi 3","Qwen3.5","Qwen3.5 MoE","Qwen4")
     fun family(code:Int)=arch.getOrNull(code)?:"未知架构"
 }
 
+internal val Model.qwen4 get()=archCode==12
 internal val Model.family get()=Formats.family(if(archCode>=0) archCode else if(deep) 2 else if(moe) 1 else 0)
 internal val Model.chatKind get()=ChatKind.entries.getOrNull(chatCode)?:if(deep) ChatKind.DEEP else ChatKind.QWEN
 internal val Model.splitKind get()=SplitKind.entries.getOrNull(splitCode)?:if(deep) SplitKind.DEEP else SplitKind.QWEN
-internal val Model.thoughtControl get()=chatKind==ChatKind.QWEN || chatKind==ChatKind.DEEP
+internal val Model.thoughtControl get()=chatKind==ChatKind.QWEN || chatKind==ChatKind.DEEP || chatKind==ChatKind.QWEN4
 internal val Model.addBos get()=flags>=0 && (flags and 2)!=0
 internal val Model.headFormat get()=if(outputCode>=0) outputCode else if(deep || quantId==12) 14 else quantId
 internal val Model.denseSupported get()=if(flags>=0) (flags and 1)!=0 else !moe && !deep && quantId in listOf(8,12,13,14)
 internal val Model.tensorSummary get()=Formats.names(typeMask).ifEmpty{listOf(quant)}.joinToString(" · ")
 internal val Model.templateLabel get()=when(chatKind) {
+    ChatKind.QWEN4 -> "Qwen4 · 自研 CPU"
     ChatKind.QWEN -> "Qwen · 可切换思考"
     ChatKind.CHATML -> "ChatML"
     ChatKind.LLAMA3 -> "Llama 3"
@@ -56,6 +58,7 @@ internal fun Model.outputBudget(id:Int)=96*MiB+when {
 }
 internal fun Model.pathIssue(id:Int):String?=when {
     id==0 -> null
+    qwen4 -> "Qwen4 当前使用自研 CPU 路径，GPU 尚未完成数值验证。"
     id.fullGpu && moe -> "按需读取专家，与全层常驻不兼容。可选输出层加速。"
     id.fullGpu && !denseSupported && archCode==10 -> "此混合注意力变体的状态维度或量化暂不适用全层计算。"
     id.fullGpu && !denseSupported -> "此模型的量化或注意力布局尚无全层着色器。"

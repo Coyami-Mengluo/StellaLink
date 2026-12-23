@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "q4_engine.h"
 #include "deep.h"
 #include "reader.h"
 #include "deep_layout.h"
@@ -26,6 +27,9 @@ jlong registerSession(std::shared_ptr<Session> engine) {
     sessions.emplace(id,std::move(engine));
     return id;
 }
+bool q4Candidate(int fd) {
+    Mapped header(fd,128ull<<20);return q4::candidate(header);
+}
 bool deepCandidate(int fd) {
     struct stat info{};
     return fstat(fd,&info)==0 && info.st_size>=0 && uint64_t(info.st_size)>=deep::DataBytes &&
@@ -45,6 +49,11 @@ BRIDGE(jstring,devices)(JNIEnv *env,jobject) {
     catch(const std::exception &e){failure(env,e);return nullptr;}
 }
 namespace {
+jlongArray inspection(JNIEnv *env,q4::Layout &&w) {
+    if(!w.vocab.tokens.empty()) {Tokenizer verified(std::move(w.vocab));}
+    const auto values=w.fields();jlong fields[21];for(size_t i=0;i<values.size();i++)fields[i]=values[i];
+    auto arr=env->NewLongArray(21);if(arr)env->SetLongArrayRegion(arr,0,21,fields);return arr;
+}
 jlongArray inspection(JNIEnv *env,Weights &&w) {
     // Validate the tokenizer at both entry points. Match open() without
     // constructing a KV cache or materializing model weights.
@@ -76,6 +85,7 @@ jlongArray inspection(JNIEnv *env,deep::Archive &&w) {
 }
 BRIDGE(jlongArray,inspect)(JNIEnv *env,jobject,jint fd) {
     try {
+        if(q4Candidate(fd)) return inspection(env,q4::Layout(fd));
         if(deepCandidate(fd)) return inspection(env,deep::Archive({&fd,1},deep::Open::Inspect));
         return inspection(env,Weights(fd,true));
     } catch(const std::exception &e){failure(env,e);return nullptr;}
@@ -94,6 +104,7 @@ BRIDGE(jlongArray,preview)(JNIEnv *env,jobject,jbyteArray header,jlong size) {
             ~Release() {env->ReleaseByteArrayElements(src,buf,JNI_ABORT);}
         } guard{env,header,data};
         Bytes bytes(reinterpret_cast<const byte*>(data),length);
+        if(q4::candidate(Mapped(bytes,size)))return inspection(env,q4::Layout(bytes,size));
         if(uint64_t(size)>=deep::DataBytes && uint64_t(size)<=deep::DataBytes+(8ull<<20))
             return inspection(env,deep::Archive(bytes,size));
         return inspection(env,Weights(bytes,size));
@@ -118,6 +129,7 @@ BRIDGE(jlong,open)(JNIEnv *env,jobject,jint fd,jint context,jint threads,jint ca
         if(dotOnly) opt.batchKernel=BatchKernel::Dot;
         opt.gpuContext=gpuContext;
         opt.batch=16;
+        if(q4Candidate(fd)) return registerSession(std::make_shared<q4::TextEngine>(fd,opt));
         if(deepCandidate(fd)) return registerSession(
             std::make_shared<deep::TextEngine>(std::span<const int>(&fd,1),opt));
         return registerSession(std::make_shared<Engine>(fd,opt));

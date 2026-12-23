@@ -158,6 +158,7 @@ internal object ChatTemplate {
                     else {part(" "+content.trim());cuts.add(-6);if(bos) cuts.add(-5)}
                 }
                 ChatKind.PLAIN -> part(role+"\n"+content+"\n")
+                ChatKind.QWEN4 -> error("Qwen4 must use Qwen4Prompt")
                 ChatKind.DEEP -> error("DeepSeek 使用专用模板")
             }
         }
