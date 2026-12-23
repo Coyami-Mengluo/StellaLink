@@ -299,6 +299,9 @@ struct TextEngine::Impl {
         math.linear(b.index.q, input.data(), iq.data(), n);
         math.linear(b.index.k, input.data(), ik.data(), n);
         dump("Qcur_full", layer, q);
+        std::vector<int> previousRows;
+        if (kv->disk())
+            previousRows.reserve(std::min<uint64_t>(opt.context, uint64_t(w.idxTop) + ip));
         for (int s = 0; s < n; s++) {
             checkStop();
             int t = pos + s, len = t + 1, npool = len / ip;
@@ -376,8 +379,24 @@ struct TextEngine::Impl {
                 Floats selected(rows.begin(), rows.end());
                 dump("indexer_selected", layer, selected);
             }
-            const Half *selectedK = kv->selected(l.kvIndex, false, rows, keyTile);
-            const Half *selectedV = kv->selected(l.kvIndex, true, rows, valueTile);
+            const Half *selectedK, *selectedV;
+            // Within one layer/batch a causal selection often only appends the
+            // current token. Keep the bounded selection tile, not all history.
+            // Any changed pool/top-k membership invalidates this fast path.
+            const bool append = kv->disk() && rows.size() == previousRows.size() + 1 &&
+                                rows.back() == t && !previousRows.empty() &&
+                                std::equal(previousRows.begin(), previousRows.end(), rows.begin());
+            if (append) {
+                keyTile.insert(keyTile.end(), newK.begin(), newK.end());
+                valueTile.insert(valueTile.end(), newV.begin(), newV.end());
+                selectedK = keyTile.data();
+                selectedV = valueTile.data();
+            } else {
+                selectedK = kv->selected(l.kvIndex, false, rows, keyTile);
+                selectedV = kv->selected(l.kvIndex, true, rows, valueTile);
+            }
+            if (kv->disk())
+                previousRows.assign(rows.begin(), rows.end());
             math.pool.parallel(w.heads, [&](int lo, int hi) {
                 for (int h = lo; h < hi; h++) {
                     auto query = q.data() + s * qd * 2 + h * d * 2;

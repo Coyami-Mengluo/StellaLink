@@ -117,6 +117,7 @@ class QsaStore {
         store.reset();
         readBytes = writtenBytes = reads = writes = 0;
     }
+    bool disk() const { return store.disk(); }
     StorageStats stats() const {
         return {layerBytes * layers, store.allocatedBytes(), readBytes, writtenBytes, reads, writes,
                 store.disk()};

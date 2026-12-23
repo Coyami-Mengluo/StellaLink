@@ -438,7 +438,7 @@ int Layout::poolSize() const {
 }
 uint64_t Layout::workspaceBytes() const {
     const uint64_t selected = uint64_t(idxTop) + poolSize();
-    const uint64_t vectors = selected * (4ull * kvDim() + 4ull * heads + 4);
+    const uint64_t vectors = selected * (4ull * kvDim() + 4ull * heads + 8);
     const uint64_t indexTile = 256ull * idxDim * 6 + uint64_t(kvLayers) * idxDim * 4;
     return std::max<uint64_t>(16ull << 20, vectors + indexTile + (1ull << 20));
 }
