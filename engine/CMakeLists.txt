@@ -76,3 +76,8 @@ if(STELLA_PHONE_TOOLS)
   target_compile_options(stella-q4-native PRIVATE -O3 -Wall -Wextra -ffp-contract=fast)
   target_link_libraries(stella-q4-native PRIVATE android log vulkan neuralnetworks)
 endif()
+
+if(STELLA_PHONE_TOOLS)
+  add_executable(stella-q4-layout-tests q4_layout_tests.cpp q4_layout.cpp gguf.cpp)
+  target_compile_options(stella-q4-layout-tests PRIVATE -O2 -Wall -Wextra)
+endif()
