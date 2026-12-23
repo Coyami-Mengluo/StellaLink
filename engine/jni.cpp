@@ -51,8 +51,12 @@ BRIDGE(jstring,devices)(JNIEnv *env,jobject) {
 namespace {
 jlongArray inspection(JNIEnv *env,q4::Layout &&w) {
     if(!w.vocab.tokens.empty()) {Tokenizer verified(std::move(w.vocab));}
-    const auto values=w.fields();jlong fields[21];for(size_t i=0;i<values.size();i++)fields[i]=values[i];
-    auto arr=env->NewLongArray(21);if(arr)env->SetLongArrayRegion(arr,0,21,fields);return arr;
+    const auto values=w.fields();
+    const std::vector<jlong> fields(values.begin(),values.end());
+    const auto count=static_cast<jsize>(fields.size());
+    auto arr=env->NewLongArray(count);
+    if(arr)env->SetLongArrayRegion(arr,0,count,fields.data());
+    return arr;
 }
 jlongArray inspection(JNIEnv *env,Weights &&w) {
     // Validate the tokenizer at both entry points. Match open() without
