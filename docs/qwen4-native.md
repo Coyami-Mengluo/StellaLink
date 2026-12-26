@@ -1,9 +1,8 @@
-# Qwen4 self-developed CPU text path
+# Qwen4 CPU text path
 
-This implementation executes `qwen4exp` on StellaLink's own CPU graph. There is
-no third-party inference runtime, bundled inference library, or submodule. Existing
-model paths remain unchanged. Fixed upstream code is a development-time oracle
-and format reference, not a production dependency.
+StellaLink executes `qwen4exp` using the Qwen4 CPU graph described below.
+The separate llama.cpp engine is available in the application. The numerical
+reference for this graph uses the pinned revision listed in NOTICE.
 
 ## Scope and limits
 

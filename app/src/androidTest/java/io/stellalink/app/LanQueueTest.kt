@@ -212,6 +212,79 @@ class LanQueueTest {
         assertTrue(delivered.reusable);assertFalse(delivered.failed)
     }
 
+    // The writer must wake without relying on token arrival or a short polling
+    // deadline. The timeout is only a deadlock guard, not a performance target.
+    private fun waitingWriter(call:ApiCall,eventsOpen:Boolean=false):FutureTask<ApiDelta> {
+        val task=FutureTask {call.awaitOutput(eventsOpen,60_000)}
+        val waiter=thread(name="Queue-test-writer",isDaemon=true) {task.run()}
+        waitFor("Writer did not enter the condition wait") {
+            waiter.state==Thread.State.WAITING || waiter.state==Thread.State.TIMED_WAITING
+        }
+        return task
+    }
+
+    @Test fun startHeartbeatEmptyCompletionAndCancelWakeWithoutText()=Fixture(app).use {f->
+        fun stream()=ApiCall(f.host,ApiChat.parse(body(true).toString().toByteArray(),"test"))
+        val empty=stream()
+        val beforeStart=waitingWriter(empty)
+        empty.started=true
+        assertSame(ApiDelta.Start,beforeStart.get(5,TimeUnit.SECONDS))
+        assertSame(ApiDelta.Heartbeat,empty.awaitOutput(true,0))
+        val beforeEnd=waitingWriter(empty,true)
+        empty.finishOutput()
+        empty.done=true
+        assertSame(ApiDelta.End,beforeEnd.get(5,TimeUnit.SECONDS))
+        val cancelled=stream()
+        val beforeCancel=waitingWriter(cancelled)
+        cancelled.cancelled=true
+        assertSame(ApiDelta.End,beforeCancel.get(5,TimeUnit.SECONDS))
+        assertFalse(cancelled.done)
+    }
+
+    @Test fun fullStreamDrainsInOrderWithNoControlSlotLost()=Fixture(app).use {f->
+        val call=ApiCall(f.host,ApiChat.parse(body(true).toString().toByteArray(),"test"))
+        call.started=true
+        repeat(256) {call.offer(it.toString())}
+        call.finishOutput()
+        call.done=true
+        assertSame(ApiDelta.Start,call.awaitOutput(false))
+        repeat(256) {assertEquals(ApiDelta.Text(it.toString()),call.awaitOutput(true,0))}
+        assertSame(ApiDelta.End,call.awaitOutput(true,0))
+        val saturated=ApiCall(f.host,call.request)
+        repeat(256) {saturated.offer("x")}
+        rejected(runCatching {saturated.offer("excess")},503,"client_too_slow")
+        assertTrue(saturated.cancelled)
+        assertSame(ApiDelta.End,saturated.awaitOutput(true,0))
+    }
+
+    @Test fun nonstreamAggregatesWithoutFillingStreamingQueue()=Fixture(app).use {f->
+        val call=f.call()
+        val waiting=waitingWriter(call)
+        call.started=true
+        repeat(4096) {call.offer("星。")}
+        call.finishOutput()
+        assertFalse(waiting.isDone)
+        assertFalse(call.cancelled)
+        assertThrows(IllegalStateException::class.java) {call.responseText()}
+        call.done=true
+        assertSame(ApiDelta.End,waiting.get(5,TimeUnit.SECONDS))
+        assertEquals("星。".repeat(4096),call.responseText())
+    }
+
+    @Test fun nonstreamToolResponseKeepsCallsAndNullContent()=Fixture(app).use {f->
+        peer(f,toolBody().put("stream",false)).use {p->
+            finishResponse(f.admission(),tool=true)
+            val raw=p.all()
+            assertTrue(raw.startsWith("HTTP/1.1 200 OK"))
+            val choice=JSONObject(raw.substringAfter("\r\n\r\n")).getJSONArray("choices").getJSONObject(0)
+            assertEquals("tool_calls",choice.getString("finish_reason"))
+            val message=choice.getJSONObject("message")
+            assertTrue(message.isNull("content"))
+            assertEquals("lookup",message.getJSONArray("tool_calls").getJSONObject(0)
+                .getJSONObject("function").getString("name"))
+        }
+    }
+
     @Test fun toolPolicyFailureExistsBeforeEngineCompletion()=Fixture(app).use {f->
         val request=ApiChat.parse(toolBody().toString().toByteArray(),"test")
         val bad=ApiCall(f.host,request)

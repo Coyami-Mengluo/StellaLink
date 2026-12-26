@@ -55,16 +55,19 @@ internal data class Repo(val hub:Hub,val id:String,val downloads:Long=0,val like
 }
 internal data class Artifact(val path:String,val size:Long,val digest:String) {
     init {
-        require(path.length<=1024 && path.endsWith(".gguf",true) && webPath(path).isNotBlank() &&
+        require(path.length<=1024 && ImageWeights.supported(path) && webPath(path).isNotBlank() &&
             size in 24..(1L shl 40) && (digest.isEmpty() || digest.matches(Regex("[a-f0-9]{64}")))) {
-            "GGUF 的名称、长度或校验值无效"
+            "模型文件的名称、长度或校验值无效"
         }
     }
 }
-internal data class ChoiceFile(val repo:Repo,val path:String,val files:List<Artifact>,val expected:Int=1) {
-    val name=path.substringAfterLast('/')
+internal data class ChoiceFile(val repo:Repo,val path:String,val files:List<Artifact>,val expected:Int=1,
+                              val image:Boolean=path.endsWith(".safetensors",true)) {
+    val safeTensors=path.endsWith(".safetensors",true)
+    val name=if(safeTensors && '/' in path)
+        path.substringBeforeLast('/').substringAfterLast('/')+"-"+path.substringAfterLast('/') else path.substringAfterLast('/')
     val size=files.sumOf { it.size }
-    val complete=expected==files.size && expected in 1..512
+    val complete=expected==files.size && expected in 1..512 && (!safeTensors || image && expected==1)
     val verifiedSource=files.all { it.digest.isNotEmpty() }
     val identity=repo.hub.name+":"+repo.id+"/"+path+"#"+expected
     // Converted artifacts sometimes retain the source precision (e.g.
@@ -72,7 +75,7 @@ internal data class ChoiceFile(val repo:Repo,val path:String,val files:List<Arti
     val quant=Regex("""(?i)(?:^|[-_. ])([IT]?Q[0-9][A-Z0-9_]*|BF16|F16|F32|F8_E4M3|MXFP4|NVFP4|PTQ1_0)(?=[.\- ]|$)""")
         .findAll(name).lastOrNull()?.groupValues?.get(1)?.uppercase(Locale.ROOT)
     fun json():JSONObject = JSONObject().put("hub",repo.hub.name).put("id",repo.id)
-        .put("revision",repo.revision).put("path",path).put("files",JSONArray().apply {
+        .put("revision",repo.revision).put("path",path).put("image",image).put("files",JSONArray().apply {
             for(f in files) put(JSONArray(listOf(f.path,f.size,f.digest)))
         })
     companion object {
@@ -84,7 +87,7 @@ internal data class ChoiceFile(val repo:Repo,val path:String,val files:List<Arti
                 val row=list.getJSONArray(it)
                 Artifact(row.getString(0),row.getLong(1),row.getString(2))
             }
-            return groupFiles(repo,files).single().also {
+            return groupFiles(repo,files).single().let {it.copy(image=it.safeTensors || obj.optBoolean("image"))}.also {
                 require(it.complete && it.path==obj.getString("path"))
             }
         }
@@ -217,10 +220,10 @@ internal class HubClient(private val shouldStop:()->Boolean={false}) {
         }
         return PageResult(items,result.next)
     }
-    fun files(repo:Repo):List<ChoiceFile> {
+    fun files(repo:Repo,images:Boolean=false):List<ChoiceFile> {
         val all=mutableListOf<Artifact>()
         fun add(path:String,size:Long,rawHash:String) {
-            if(!path.endsWith(".gguf",true) || size<24) return
+            if(!ImageWeights.supported(path) || !images && !path.endsWith(".gguf",true) || size<24) return
             val digest=rawHash.removePrefix("sha256:").lowercase(Locale.ROOT)
                 .takeIf{it.matches(Regex("[0-9a-f]{64}"))}.orEmpty()
             all+=Artifact(path,size,digest)
@@ -251,7 +254,7 @@ internal class HubClient(private val shouldStop:()->Boolean={false}) {
                 check(++count<100) {"仓库文件过多"}
             } while(suffix.isNotEmpty())
         }
-        return groupFiles(repo,all)
+        return groupFiles(repo,all).map {it.copy(image=images)}
     }
     fun <T> range(repo:Repo,file:Artifact,from:Long,until:Long,consume:(InputStream)->T):T {
         require(from in 0 until until && until<=file.size)

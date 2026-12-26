@@ -2,17 +2,25 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#ifdef _WIN32
+#include "windows_math.h"
+#else
 #include <unistd.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <asm/hwcap.h>
+#endif
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
 namespace stella {
 
 Pool::Pool(int n) {
+#ifdef _WIN32
+    check(n>=1 && unsigned(n)<=std::max(1u,std::thread::hardware_concurrency()),"线程数超过本机 CPU 核心数");
+#else
     check(n>=1 && n<=std::max<long>(sysconf(_SC_NPROCESSORS_CONF),1),"线程数超过本机 CPU 核心数");
+#endif
     try {
         for(int i=1;i<n;i++) threads.emplace_back([this,i]{run(i);});
     } catch (...) {
@@ -64,8 +72,12 @@ bool hasDot() {
 #endif
 }
 bool hasI8mm() {
+#ifdef __aarch64__
     static const bool yes=(getauxval(AT_HWCAP2)&HWCAP2_I8MM)!=0;
     return yes;
+#else
+    return false;
+#endif
 }
 bool hasSme2() {
 #ifdef STELLA_EXPERIMENTAL_SME2
@@ -106,6 +118,9 @@ BatchKernel Math::choose(const Tensor &w,int batch) const {
     return BatchKernel::Dot;
 }
 std::string Math::backend() const {
+#ifdef _WIN32
+    return "CPU · AVX2 · FMA";
+#endif
     if(!dot8) return "CPU · FP32";
     std::string s="CPU · DotProd";
     if(i8mmCalls) s+=" · I8MM";
@@ -113,6 +128,9 @@ std::string Math::backend() const {
     return s;
 }
 float dot(const float *a,const float *b,int n) {
+#ifdef _WIN32
+    return desktop::dotAvx(a,b,n);
+#endif
     float sum=0;
     int j=0;
 #ifdef __aarch64__
@@ -153,6 +171,22 @@ void Math::linear(const Tensor &w,const float *x,float *out,int batch) {
     check(batch>=1 && batch<=16,"矩阵批量越界");
     const auto *info=format(w.type);
     check(info && w.cols>0 && w.cols%info->width==0,"无法计算此张量格式");
+#ifdef _WIN32
+    Floats equivalent;
+    if(compareInt8 && w.cols%32==0) {
+        const int n=batch*w.cols/32;
+        acts.resize(n);
+        quantize32(x,acts.data(),n);
+        equivalent.resize(n*32);
+        for(int j=0;j<n;j++) for(int k=0;k<32;k++)
+            equivalent[j*32+k]=acts[j].scale*acts[j].quant[k];
+        x=equivalent.data();
+    }
+    if(w.type==Q8_0) {
+        pool.parallel(w.rows,[&](int b,int e){desktop::linearQ8(w,b,e,x,batch,out);});
+        return;
+    }
+#else
     if(dot8 && info->fast) {
         int n=batch*w.cols/32;
         acts.resize(n);
@@ -206,6 +240,7 @@ void Math::linear(const Tensor &w,const float *x,float *out,int batch) {
         }
         return;
     }
+#endif
     pool.parallel(w.rows,[&](int b,int e){
         thread_local Floats tmp;
         if(w.type!=F32) tmp.resize(w.cols);

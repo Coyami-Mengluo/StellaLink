@@ -59,7 +59,8 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStop() {
         super.onStop()
-        if(!isChangingConfigurations && studio.state.value.streaming) studio.pause("已切到后台，生成已停止")
+        if(!isChangingConfigurations && (studio.state.value.streaming || studio.state.value.stage==Stage.IMAGE))
+            studio.pause("已切到后台，生成已停止")
     }
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level:Int) {
@@ -104,9 +105,10 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
         snack.showSnackbar(msg,withDismissAction=true,duration=SnackbarDuration.Short)
         if(studio.state.value.notice==msg) studio.message(null)
     }
-    DisposableEffect(state.streaming,view) {
+    val active=state.streaming || state.stage==Stage.IMAGE
+    DisposableEffect(active,view) {
         val old=view.keepScreenOn
-        if(state.streaming) view.keepScreenOn=true
+        if(active) view.keepScreenOn=true
         onDispose {view.keepScreenOn=old}
     }
     LaunchedEffect(state.page,state.streaming) {
@@ -124,6 +126,7 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
                     verticalAlignment=Alignment.CenterVertically) {
                     Text(when(state.page) {
                         Page.CHAT->"StellaLink"
+                        Page.IMAGE->"图像生成"
                         Page.MODELS->"模型库"
                         Page.DEVICE->"设备"
                     }, Modifier.weight(1f),fontSize=23.sp,letterSpacing=(-.65).sp,fontWeight=FontWeight.Bold,
@@ -138,13 +141,18 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
                         studio.refresh()
                         studio.probe()
                     }
-                    Tool(Mark.Tune,if(state.loaded==null || state.page==Page.MODELS) "默认推理设置" else "推理设置",!state.busy){focus.clearFocus();settings=true}
+                    if(state.page!=Page.IMAGE) Tool(Mark.Tune,if(state.loaded==null || state.page==Page.MODELS) "默认推理设置" else "推理设置",!state.busy){focus.clearFocus();settings=true}
                 }
                 Row(Modifier.weight(1f).fillMaxWidth()) {
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment=Alignment.TopCenter) {
-                        Box(Modifier.widthIn(max=680.dp).fillMaxSize()) {
+                        Box(Modifier.widthIn(max=if(state.page==Page.IMAGE) 1160.dp else 680.dp).fillMaxSize()) {
                             when(state.page) {
                                 Page.CHAT->ChatScreen(state,studio,pick,{studio.catalog()},{studio.catalog(true)},{settings=true})
+                                Page.IMAGE->PictureScreen(studio,state,wide) {
+                                    focus.clearFocus()
+                                    discover.imageMode(true)
+                                    studio.catalog(true)
+                                }
                                 Page.MODELS->Models(state,studio,discover,pick)
                                 Page.DEVICE->DeviceScreen(state,studio) {
                                     UpdateEntry(update) {
@@ -155,7 +163,7 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
                             }
                         }
                     }
-                    if(wide && state.page!=Page.DEVICE) {
+                    if(wide && state.page!=Page.DEVICE && state.page!=Page.IMAGE) {
                         VerticalDivider(color=palette.outlineVariant)
                         Box(Modifier.width(305.dp).fillMaxHeight()) {DeviceScreen(state,studio,true)}
                     }
@@ -177,6 +185,7 @@ private class ChooseModels: ActivityResultContracts.OpenMultipleDocuments() {
         for(item in Page.entries) {
             val (icon,name)=when(item) {
                 Page.CHAT -> Mark.Chat to "对话"
+                Page.IMAGE -> Mark.Picture to "生图"
                 Page.MODELS -> Mark.Library to "模型"
                 Page.DEVICE -> Mark.Device to "设备"
             }

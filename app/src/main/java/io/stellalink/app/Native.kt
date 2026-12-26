@@ -18,9 +18,14 @@ internal object Native {
     external fun inspect(fd: Int): LongArray
     external fun preview(header: ByteArray, size: Long): LongArray
     external fun formats(): String
+    external fun openLlama(fd:Int,context:Int,threads:Int,budget:Long,chat:Int,gpu:Boolean=false):Long
     external fun open(fd: Int, context: Int, threads: Int, cacheMiB: Int, budget: Long, gpu: Int,
-                      scratch:Int = -1,streamWeights:Boolean = false,dotOnly:Boolean = false,gpuContext:Int=0): Long
+                      scratch:Int = -1,streamWeights:Boolean = false,dotOnly:Boolean = false,gpuContext:Int=0,
+                      gpuBytes:Long=0): Long
     external fun backend(id: Long): String
+    external fun openSuffix(fd:Int, context:Int, threads:Int, cacheMiB:Int, budget:Long, scratch:Int,
+                            cut:Int, layers:Int, width:Int, preferGpu:Boolean, portable:Boolean):LongArray
+    external fun suffixStep(id:Long, position:Int, count:Int, input:ByteArray, output:ByteArray)
     external fun generate(id: Long, text: ByteArray, cuts: IntArray, limit: Int, temperature: Float,
                           seed: Int, topP: Float = 0.9f, target: TokenSink): DoubleArray
     external fun stop(id: Long)
@@ -61,15 +66,36 @@ internal object ChatTemplate {
         format(messages(turns),thinking,system,if(deep) ChatKind.DEEP else ChatKind.QWEN,SplitKind.QWEN,false)
 
     fun forModel(model:Model,turns:List<Turn>,thinking:Boolean,system:String=""):Prompt =
-        if(model.archCode==12) Qwen4Prompt.encode(messages(turns),listOfNotNull(system.takeIf{it.isNotBlank()}),thinking)
+        if(model.llamaOnly && model.chatKind==ChatKind.PLAIN) enginePrompt(messages(turns),system)
+        else if(model.qwen4 || model.chatKind==ChatKind.QWEN4)
+            Qwen4Prompt.encode(messages(turns),listOfNotNull(system.takeIf{it.isNotBlank()}),thinking)
         else format(messages(turns),thinking && model.thoughtControl,system,model.chatKind,model.splitKind,model.addBos)
+
+    private fun enginePrompt(turns:List<ApiMessage>,system:String):Prompt {
+        require(turns.isNotEmpty() && turns.last().role=="user") {"请输入问题"}
+        val data=ByteArrayOutputStream()
+        val cuts=Cuts()
+        fun add(role:Int,text:String) {
+            if(text.isBlank()) return
+            require(text.length<=MAX_BYTES) {"请缩短对话"}
+            val raw=text.toByteArray(Charsets.UTF_8)
+            require(data.size()+raw.size<=MAX_BYTES) {"请缩短对话"}
+            cuts.add(role)
+            data.write(raw)
+            cuts.add(data.size())
+        }
+        add(-103,system)
+        for(turn in turns) add(if(turn.role=="user") -101 else -102,turn.text)
+        return Prompt(data.toByteArray(),cuts.toIntArray())
+    }
 
     private fun messages(turns:List<Turn>)=turns.map {
         ApiMessage(if(it.user) "user" else "assistant",if(it.user) it.text else it.replyParts().body)
     }
 
     fun forApi(model:Model,request:ApiChat):Prompt {
-        if(model.archCode==12) return Qwen4Prompt.encode(request.messages,request.systemMessages,false,request.tools,request.systemParts)
+        if(model.qwen4 || model.chatKind==ChatKind.QWEN4)
+            return Qwen4Prompt.encode(request.messages,request.systemMessages,false,request.tools,request.systemParts)
         if(request.tools.definitions.isEmpty() && request.messages.none{it.calls.isNotEmpty() || it.role=="tool"})
             return forModel(model,request.turns,false,request.system)
         val prepared=ToolPrompt.prepare(request,model.toolFormat())

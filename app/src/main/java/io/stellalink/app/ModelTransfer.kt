@@ -344,9 +344,14 @@ internal class ModelTransfer(
     }
     private fun verify(fd:FileDescriptor,plan:GgufLayout) {
         progress(0,checking=true,force=true)
-        read(fd,0,4)
-        if(buffer[0]!=71.toByte() || buffer[1]!=71.toByte() || buffer[2]!=85.toByte() || buffer[3]!=70.toByte())
-            throw BadDigest(0)
+        if(choice.image) {
+            val kind=try {ImageWeights.inspect(fd,plan.size)} catch(_:IllegalArgumentException) {throw BadDigest(0)}
+            if((kind==ImageWeights.Kind.GGUF)==choice.safeTensors) throw BadDigest(0)
+        } else {
+            read(fd,0,4)
+            if(buffer[0]!=71.toByte() || buffer[1]!=71.toByte() || buffer[2]!=85.toByte() || buffer[3]!=70.toByte())
+                throw BadDigest(0)
+        }
         prefix(fd,plan,plan.size)
         for(part in plan.sections) {
             checkRunning(false)

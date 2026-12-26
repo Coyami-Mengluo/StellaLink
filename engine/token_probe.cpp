@@ -51,7 +51,7 @@ int main(int argc,char **argv) {
             total+=actual.size();
         }
         check(in.file.peek()==std::char_traits<char>::eof(),"Trailing fixture data");
-        std::cout<<"PASS Qwen4 self-developed tokenizer: "<<tests<<" cases, "<<total<<" exact token IDs\n";
+        std::cout<<"PASS Qwen4 tokenizer: "<<tests<<" cases, "<<total<<" exact token IDs\n";
         return 0;
     } catch(const std::exception &e) {std::cerr<<e.what()<<"\n";return 2;}
 }

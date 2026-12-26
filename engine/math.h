@@ -72,6 +72,10 @@ class Math {
     BatchKernel requested;
 public:
     Pool pool;
+#ifdef _WIN32
+    // Use the shader's activation format only for independent GPU validation.
+    bool compareInt8=false;
+#endif
     uint64_t i8mmCalls=0,smeCalls=0,dotCalls=0,smeFallbacks=0;
     explicit Math(int n,bool reference=false,bool pack=true,BatchKernel kernel=BatchKernel::Auto):
         dot8(!reference && hasDot()),packBatches(pack),requested(kernel),pool(n){}

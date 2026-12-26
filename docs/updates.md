@@ -1,5 +1,7 @@
 # 安装与更新 StellaLink
 
+本页介绍 Android APK。Windows 标准版的安装器、便携包与独立签名清单见 [Windows 更新与卸载](../windows/README.md#更新与卸载)。两端使用不同的更新通道，已生成的本地安装包需要发布后才能被在线检查发现。
+
 ## 第一次安装
 
 1. 用 Android 10 或更新的 arm64 手机打开 [StellaLink 正式发布页](https://github.com/Coyami-Mengluo/StellaLink/releases/latest)。

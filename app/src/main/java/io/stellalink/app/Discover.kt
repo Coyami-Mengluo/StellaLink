@@ -15,7 +15,7 @@ internal data class Results(
     val hub:Hub=Hub.MS, val query:String="", val gguf:Boolean=true, val latest:Boolean=false,
     val submitted:String="", val items:List<Repo> = emptyList(), val next:String?=null,
     val total:Int?=null, val repo:Repo?=null, val files:List<ChoiceFile> = emptyList(),
-    val filter:String="", val working:Boolean=false, val error:String?=null
+    val filter:String="", val working:Boolean=false, val error:String?=null, val images:Boolean=false
 )
 
 /** Search is only initiated by a user action. Never pre-fetch using chat or clipboard text. */
@@ -55,9 +55,12 @@ internal class Discover:ViewModel() {
         configure(query=v)
     }
     fun configure(query:String=state.value.query,hub:Hub=state.value.hub,gguf:Boolean=state.value.gguf,
-                  latest:Boolean=state.value.latest) {
+                  latest:Boolean=state.value.latest, images:Boolean=state.value.images) {
         stop()
-        mutable.value=Results(hub,query,gguf,latest)
+        mutable.value=Results(hub,query,gguf,latest,images=images)
+    }
+    fun imageMode(images:Boolean) {
+        if(images!=state.value.images) configure(gguf=!images,images=images)
     }
     fun search(more:Boolean=false) {
         val s=mutable.value
@@ -71,7 +74,7 @@ internal class Discover:ViewModel() {
             open(direct)
             return
         }
-        val start=if(more) s else Results(s.hub,s.query,s.gguf,s.latest,query)
+        val start=if(more) s else Results(s.hub,s.query,s.gguf,s.latest,query,images=s.images)
         val cursor=if(more) s.next ?: return else null
         request(start) { http ->
             val result=http.search(s.hub,query,s.gguf,s.latest,cursor)
@@ -81,7 +84,7 @@ internal class Discover:ViewModel() {
     }
     fun open(repo:Repo) {
         val start=mutable.value.copy(hub=repo.hub,repo=repo,files=emptyList(),filter="")
-        request(start) { http -> start.copy(files=http.files(repo)) }
+        request(start) { http -> start.copy(files=http.files(repo,start.images)) }
     }
     fun back() {
         stop()

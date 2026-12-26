@@ -705,4 +705,10 @@ void main() {
     if(op==12) gatedDelta();
     if(op==13) gatedNorm();
     if(op==14) splitQ();
+    // At a device boundary the last feed-forward residual can no longer
+    // be folded into the next layer's RMSNorm.
+    if(op==15 && AT<p.cols) {
+        uint j=TOKEN*p.cols+AT;
+        putf(p.src+j,getf(p.src+j)+getf(p.aux+j));
+    }
 }

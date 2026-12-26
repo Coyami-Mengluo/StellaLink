@@ -36,6 +36,8 @@ struct TextEngine::Impl {
     std::unique_ptr<QsaStore> kv;
     std::vector<Half> newK, newV, newPool, keyTile, valueTile, indexTile;
     Floats poolValues, indexValues;
+    Floats frequencies, trig, headScores;
+    int rotaryStart = 0;
     Floats pleHistory, pleKernel, logits;
     std::vector<int> prefix;
     Trace trace;
@@ -49,13 +51,24 @@ struct TextEngine::Impl {
         uint64_t need = w.always + w.stateBytes + w.dynamicBytes(o.context) + w.workspaceBytes() +
                         (o.kvFd < 0 ? w.storageBytes(o.context) : 0) +
                         (uint64_t(o.cacheMiB) << 20) + 8 * w.maxExpert + (384ull << 20);
+#ifdef _WIN32
+        if(o.autoStorage && o.kvFd<0 && o.memoryLimit && need>o.memoryLimit) {
+            need-=w.storageBytes(o.context);
+            opt.kvFd=0;
+        }
+#endif
         check(!o.memoryLimit || need <= o.memoryLimit,
               "Qwen4 native working memory exceeds budget; reduce context/cache");
         kv = std::make_unique<QsaStore>(w.kvLayers, o.context, w.kvDim(), w.idxDim, w.poolSize(),
-                                        o.kvFd, [this] { checkStop(); });
+                                        opt.kvFd, [this] { checkStop(); });
         const size_t selected = std::min<uint64_t>(o.context, uint64_t(w.idxTop) + w.poolSize());
         keyTile.reserve(selected * w.kvDim());
         valueTile.reserve(selected * w.kvDim());
+        headScores.reserve(selected * w.heads);
+        frequencies.resize(w.rot / 2);
+        for (int i = 0; i < w.rot / 2; i++)
+            frequencies[i] = std::pow(w.theta, -float(2 * i) / w.rot);
+        trig.resize(size_t(o.batch + 1) * w.rot);
         indexTile.reserve(size_t(256) * w.idxDim);
         newK.resize(w.kvDim());
         newV.resize(w.kvDim());
@@ -141,15 +154,30 @@ struct TextEngine::Impl {
             }
         dump("hc_combine", layer, x);
     }
-    void rope(float *x, int width, int pos) {
+    // All attention blocks share the rotary frequencies and pool size. Slot
+    // zero covers a pool that started before this batch but completes in it.
+    void prepareRotary(int pos, int n) {
+        rotaryStart = pos;
+        const int pool = w.poolSize();
+        const bool priorPool = (pos % pool) && (pos % pool + n >= pool);
+        for (int s = priorPool ? -1 : 0; s < n; s++) {
+            int t = s < 0 ? pos - pos % pool : pos + s;
+            auto dest = trig.data() + (s + 1) * w.rot;
+            for (int j = 0; j < w.rot / 2; j++) {
+                float angle = t * frequencies[j];
+                dest[2 * j] = std::cos(angle);
+                dest[2 * j + 1] = std::sin(angle);
+            }
+        }
+    }
+    void rope(float *x, int pos) const {
+        auto table = trig.data() + std::max(0, pos - rotaryStart + 1) * w.rot;
         for (int j = 0; j < w.rot / 2; j++) {
-            float angle = pos * std::pow(w.theta, -float(2 * j) / w.rot);
-            float c = std::cos(angle), s = std::sin(angle);
+            float c = table[2 * j], s = table[2 * j + 1];
             float a = x[j], b = x[j + w.rot / 2];
             x[j] = a * c - b * s;
             x[j + w.rot / 2] = a * s + b * c;
         }
-        (void)width;
     }
     void ple(Floats &x, std::span<const int> tokens, int layer) {
         int n = int(tokens.size()), hd = w.dim * w.hc, hist = (w.pleConv - 1) * w.pleNgram;
@@ -290,17 +318,21 @@ struct TextEngine::Impl {
         auto &l = b.core;
         auto &cache = attn[layer];
         int pos = int(prefix.size()), kd = w.kvDim(), qd = w.qDim(), d = w.head, ip = b.index.pool;
+        // Before any complete pool can be excluded, all causal rows are
+        // selected. Still maintain pooled keys for subsequent sparse steps.
+        bool needQuery = trace || (pos + n) / ip > w.idxTop / ip;
         Floats q(size_t(n) * qd * 2), k(size_t(n) * kd), v(k.size()),
-            iq(size_t(n) * w.idxHeads * w.idxDim), ik(size_t(n) * w.idxDim), out(size_t(n) * qd),
+            iq(needQuery ? size_t(n) * w.idxHeads * w.idxDim : 0), ik(size_t(n) * w.idxDim), out(size_t(n) * qd),
             projected(size_t(n) * w.dim);
         math.linear(l.q, input.data(), q.data(), n);
         math.linear(l.k, input.data(), k.data(), n);
         math.linear(l.v, input.data(), v.data(), n);
-        math.linear(b.index.q, input.data(), iq.data(), n);
+        if (needQuery)
+            math.linear(b.index.q, input.data(), iq.data(), n);
         math.linear(b.index.k, input.data(), ik.data(), n);
         dump("Qcur_full", layer, q);
-        std::vector<int> previousRows;
-        if (kv->disk())
+        std::vector<int> previousRows, rows, picks;
+        if (kv->disk() && needQuery)
             previousRows.reserve(std::min<uint64_t>(opt.context, uint64_t(w.idxTop) + ip));
         for (int s = 0; s < n; s++) {
             checkStop();
@@ -308,12 +340,12 @@ struct TextEngine::Impl {
             for (int h = 0; h < w.heads; h++) {
                 auto x = q.data() + s * qd * 2 + h * d * 2;
                 rms(x, l.qNorm.fp(), x, d, w.epsilon);
-                rope(x, d, t);
+                rope(x, t);
             }
             for (int h = 0; h < w.kvHeads; h++) {
                 auto x = k.data() + s * kd + h * d;
                 rms(x, l.kNorm.fp(), x, d, w.epsilon);
-                rope(x, d, t);
+                rope(x, t);
             }
             for (int j = 0; j < kd; j++) {
                 newK[j] = asHalf(k[s * kd + j]);
@@ -329,21 +361,26 @@ struct TextEngine::Impl {
                     cache.pending[j] = 0;
                 }
                 rms(dest, b.index.kNorm.fp(), dest, w.idxDim, w.epsilon);
-                rope(dest, w.idxDim, len - ip);
+                rope(dest, len - ip);
                 for (int j = 0; j < w.idxDim; j++)
                     newPool[j] = asHalf(dest[j]);
                 kv->putPool(l.kvIndex, npool - 1, newPool.data());
             }
-            auto query = iq.data() + size_t(s) * w.idxHeads * w.idxDim;
-            for (int h = 0; h < w.idxHeads; h++) {
-                auto x = query + h * w.idxDim;
-                rms(x, b.index.qNorm.fp(), x, w.idxDim, w.epsilon);
-                rope(x, w.idxDim, t);
-            }
-            std::vector<int> picks(npool);
-            std::iota(picks.begin(), picks.end(), 0);
             int keep = std::min(npool, w.idxTop / ip);
-            if (keep < npool) {
+            const bool full = keep == npool;
+            float *query = nullptr;
+            if (!full || trace) {
+                query = iq.data() + size_t(s) * w.idxHeads * w.idxDim;
+                for (int h = 0; h < w.idxHeads; h++) {
+                    auto x = query + h * w.idxDim;
+                    rms(x, b.index.qNorm.fp(), x, w.idxDim, w.epsilon);
+                    rope(x, t);
+                }
+            }
+            rows.clear();
+            if (!full) {
+                picks.resize(npool);
+                std::iota(picks.begin(), picks.end(), 0);
                 Floats scores(npool);
                 for (int first = 0; first < npool; first += 256) {
                     checkStop();
@@ -367,42 +404,48 @@ struct TextEngine::Impl {
                                   });
                 picks.resize(keep);
                 std::sort(picks.begin(), picks.end());
+                rows.reserve(keep * ip + ip);
+                for (int p : picks)
+                    for (int j = 0; j < ip; j++)
+                        rows.push_back(p * ip + j);
+                for (int j = npool * ip; j < len; j++)
+                    rows.push_back(j);
             }
-            std::vector<int> rows;
-            rows.reserve(keep * ip + ip);
-            for (int p : picks)
-                for (int j = 0; j < ip; j++)
-                    rows.push_back(p * ip + j);
-            for (int j = npool * ip; j < len; j++)
-                rows.push_back(j);
+            const size_t count = full ? size_t(len) : rows.size();
             if (trace && layer == 3) {
-                Floats selected(rows.begin(), rows.end());
+                Floats selected(count);
+                if (full) std::iota(selected.begin(), selected.end(), 0);
+                else std::copy(rows.begin(), rows.end(), selected.begin());
                 dump("indexer_selected", layer, selected);
             }
             const Half *selectedK, *selectedV;
             // Within one layer/batch a causal selection often only appends the
             // current token. Keep the bounded selection tile, not all history.
             // Any changed pool/top-k membership invalidates this fast path.
-            const bool append = kv->disk() && rows.size() == previousRows.size() + 1 &&
-                                rows.back() == t && !previousRows.empty() &&
-                                std::equal(previousRows.begin(), previousRows.end(), rows.begin());
+            const bool append = kv->disk() && s > 0 &&
+                (full || (!previousRows.empty() && count == previousRows.size() + 1 && rows.back() == t &&
+                          std::equal(previousRows.begin(), previousRows.end(), rows.begin())));
             if (append) {
                 keyTile.insert(keyTile.end(), newK.begin(), newK.end());
                 valueTile.insert(valueTile.end(), newV.begin(), newV.end());
                 selectedK = keyTile.data();
                 selectedV = valueTile.data();
+            } else if (full) {
+                selectedK = kv->prefix(l.kvIndex, false, len, keyTile);
+                selectedV = kv->prefix(l.kvIndex, true, len, valueTile);
             } else {
                 selectedK = kv->selected(l.kvIndex, false, rows, keyTile);
                 selectedV = kv->selected(l.kvIndex, true, rows, valueTile);
             }
-            if (kv->disk())
+            if (kv->disk() && !full)
                 previousRows.assign(rows.begin(), rows.end());
+            headScores.resize(count * w.heads);
             math.pool.parallel(w.heads, [&](int lo, int hi) {
                 for (int h = lo; h < hi; h++) {
                     auto query = q.data() + s * qd * 2 + h * d * 2;
                     int kh = h / (w.heads / w.kvHeads);
-                    Floats scores(rows.size());
-                    for (size_t r = 0; r < rows.size(); r++) {
+                    auto scores = std::span(headScores).subspan(h * count, count);
+                    for (size_t r = 0; r < count; r++) {
                         auto key = selectedK + r * kd + kh * d;
                         float value = 0;
                         for (int j = 0; j < d; j++)
@@ -411,7 +454,7 @@ struct TextEngine::Impl {
                     }
                     softmax(scores.data(), int(scores.size()));
                     auto y = out.data() + s * qd + h * d;
-                    for (size_t r = 0; r < rows.size(); r++) {
+                    for (size_t r = 0; r < count; r++) {
                         auto value = selectedV + r * kd + kh * d;
                         for (int j = 0; j < d; j++)
                             y[j] += scores[r] * halfFloat(value[j]);
@@ -478,26 +521,39 @@ struct TextEngine::Impl {
                 jobs[e].push_back({s, selected[j]});
             }
         }
+        cache.prepare(layer, order);
+        std::deque<ExpertCache::Ticket> tickets;
+        size_t queued = 0;
+        auto prefetch = [&] {
+            while (queued < order.size() && tickets.size() < 5)
+                tickets.emplace_back(cache.request(layer, order[queued++], usage));
+        };
+        // Overlap the first reads with the shared expert. Keep deterministic
+        // consumption/accumulation order and the same five-ticket limit.
+        prefetch();
         auto out = ffn(l.sharedGate, l.sharedUp, l.sharedDown, input.data(), n);
         for (int s = 0; s < n; s++) {
             float factor = sigmoid(dot(input.data() + s * w.dim, l.sharedRouter.fp(), w.dim));
             for (int j = 0; j < w.dim; j++)
                 out[s * w.dim + j] *= factor;
         }
-        cache.prepare(layer, order);
-        std::deque<ExpertCache::Ticket> tickets;
-        size_t queued = 0;
+        Floats subset;
         for (int e : order) {
             checkStop();
-            while (queued < order.size() && tickets.size() < 5)
-                tickets.emplace_back(cache.request(layer, order[queued++], usage));
+            prefetch();
             auto weights = cache.get(layer, tickets.front());
             tickets.pop_front();
             auto &job = jobs[e];
-            Floats subset(job.size() * w.dim);
-            for (size_t s = 0; s < job.size(); s++)
-                std::copy_n(input.data() + job[s].token * w.dim, w.dim, subset.data() + s * w.dim);
-            auto y = ffn(weights->gate, weights->up, weights->down, subset.data(), int(job.size()));
+            // Jobs were appended in token order. The decode path and any
+            // contiguous prefill group can consume the original rows in place.
+            auto source = input.data() + job.front().token * w.dim;
+            if (job.back().token - job.front().token + 1 != int(job.size())) {
+                subset.resize(job.size() * w.dim);
+                for (size_t s = 0; s < job.size(); s++)
+                    std::copy_n(input.data() + job[s].token * w.dim, w.dim, subset.data() + s * w.dim);
+                source = subset.data();
+            }
+            auto y = ffn(weights->gate, weights->up, weights->down, source, int(job.size()));
             for (size_t s = 0; s < job.size(); s++)
                 for (int j = 0; j < w.dim; j++)
                     out[job[s].token * w.dim + j] += job[s].weight * y[s * w.dim + j];
@@ -510,6 +566,7 @@ struct TextEngine::Impl {
         int n = int(tokens.size());
         check(n >= 1 && n <= opt.batch && prefix.size() + n <= size_t(opt.context),
               "Qwen4 batch exceeds context");
+        prepareRotary(int(prefix.size()), n);
         Floats x(size_t(n) * w.hc * w.dim), e(w.dim);
         for (int s = 0; s < n; s++) {
             check(tokens[s] >= 0 && tokens[s] < w.vocabSize, "Invalid Qwen4 token");

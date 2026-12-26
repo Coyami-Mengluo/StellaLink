@@ -32,3 +32,10 @@ dist/
 keystore.properties
 signing.properties
 secrets.properties
+windows/**/obj/
+windows/**/bin/
+windows/**/.vs/
+windows/**/*.user
+windows/out/
+windows/.packages/
+*.ckpt

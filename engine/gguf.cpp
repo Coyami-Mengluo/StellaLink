@@ -3,11 +3,13 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <fcntl.h>
 #include <stdexcept>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <unordered_set>
 
 namespace stella {
@@ -15,6 +17,7 @@ void check(bool ok, const std::string &message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+#ifndef _WIN32
 Mapped::Mapped(int source,size_t maximumMapping) {
     static_assert(sizeof(size_t)==8 && std::endian::native==std::endian::little);
     struct stat st{};
@@ -31,9 +34,6 @@ Mapped::Mapped(int source,size_t maximumMapping) {
         throw std::runtime_error("该文件位置不支持内存映射，请将模型放到本机存储后再试");
     }
     base=static_cast<byte*>(p);
-}
-Mapped::Mapped(Bytes prefix,uint64_t total):base(prefix.data()),size(total),mappedSize(prefix.size()) {
-    check(mappedSize>=24 && mappedSize<=size && size<=(1ull<<40),"GGUF 预览长度异常");
 }
 Mapped::~Mapped() {
     if (fd>=0 && base) munmap(const_cast<byte*>(base),mappedSize);
@@ -62,6 +62,10 @@ void Mapped::dropPages(const byte *address,size_t length) const {
     static const size_t page=sysconf(_SC_PAGESIZE);
     size_t skip=reinterpret_cast<size_t>(address)%page;
     if(length>=page) madvise(const_cast<byte*>(address)-skip,length+skip,MADV_DONTNEED);
+}
+#endif
+Mapped::Mapped(Bytes prefix,uint64_t total):base(prefix.data()),size(total),mappedSize(prefix.size()) {
+    check(mappedSize>=24 && mappedSize<=size && size<=(1ull<<40),"GGUF 预览长度异常");
 }
 size_t rowBytes(uint32_t t,int d) {
     const auto *f=format(t);

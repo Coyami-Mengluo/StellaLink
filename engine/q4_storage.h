@@ -92,6 +92,10 @@ class QsaStore {
         return view(base(layer) + 2 * keyBytes + size_t(first) * indexWidth * sizeof(Half),
                     size_t(count) * indexWidth, tile);
     }
+    const Half *prefix(int layer, bool values, int length, std::vector<Half> &tile) const {
+        check(length > 0 && length <= context, "Qwen4 KV prefix out of bounds");
+        return view(base(layer) + (values ? keyBytes : 0), size_t(length) * width, tile);
+    }
     const Half *selected(int layer, bool values, std::span<const int> ids,
                          std::vector<Half> &tile) const {
         check(!ids.empty() && ids.front() >= 0 && ids.back() < context,

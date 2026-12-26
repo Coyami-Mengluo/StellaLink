@@ -1,0 +1,16 @@
+// Optional, isolated test build of the Release native libraries.
+// Never sign instrumentation with a distribution key or reuse production data.
+gradle.beforeProject { p ->
+    p.pluginManager.withPlugin('com.android.application') {
+        p.androidComponents.finalizeDsl { dsl ->
+            dsl.testBuildType = 'release'
+            dsl.buildTypes.release.applicationIdSuffix = '.tooltest'
+            def signing = dsl.signingConfigs.create('phoneCheck')
+            signing.storeFile = new File(p.rootProject.projectDir, '.runtime/phone-check.jks')
+            signing.storePassword = 'android'
+            signing.keyAlias = 'androiddebugkey'
+            signing.keyPassword = 'android'
+            dsl.buildTypes.release.signingConfig = signing
+        }
+    }
+}

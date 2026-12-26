@@ -1,0 +1,417 @@
+<Window x:Class="StellaLink.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        xmlns:local="clr-namespace:StellaLink"
+        Title="StellaLink" Width="1280" Height="824" MinWidth="900" MinHeight="570"
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI" FontSize="14"
+        TextOptions.TextFormattingMode="Display" WindowStartupLocation="CenterScreen" Icon="StellaLink.ico"
+        Background="White" Foreground="{StaticResource Ink}" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        PreviewKeyDown="WindowKey" Closing="OnClosing" AllowDrop="True" Drop="FileDropped">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="42" ResizeBorderThickness="6" GlassFrameThickness="0"
+                            CornerRadius="0" UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
+    <Border x:Name="Frame" Background="White" BorderThickness="1" BorderBrush="#DADDE8">
+    <Grid x:Name="Surface">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="220" x:Name="RailColumn"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="312" x:Name="OptionsColumn"/>
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="48"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Border x:Name="BrandPane" Background="#F5F6FA" BorderThickness="0,0,1,0" BorderBrush="{StaticResource Line}" ClipToBounds="True">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="19,2,0,0">
+                <Image Source="{StaticResource Brand}" Width="27" Height="27"/>
+                <TextBlock Text="StellaLink" FontSize="18" FontWeight="SemiBold" Margin="9,0,0,1"/>
+            </StackPanel>
+        </Border>
+        <Border x:Name="Rail" Grid.Row="1" Background="#F5F6FA" BorderThickness="0,0,1,0" BorderBrush="{StaticResource Line}">
+            <Grid Margin="14,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="13"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Button Grid.Row="1" x:Name="NewChat" Style="{StaticResource Action}" Click="NewClicked" Height="44"
+                        HorizontalContentAlignment="Stretch" Padding="13,0" ToolTip="新建对话  Ctrl+N">
+                    <Grid>
+                        <Path Data="{StaticResource Spark}" Width="19" Height="18" Stretch="Fill" Fill="White" HorizontalAlignment="Left"/>
+                        <TextBlock Text="新建对话" Foreground="White" Margin="29,0,0,0"/>
+                        <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" Foreground="#E6E0FF" HorizontalAlignment="Right" FontSize="14"/>
+                    </Grid>
+                </Button>
+                <StackPanel Grid.Row="2" Margin="0,13,0,0">
+                    <Button x:Name="DownloadModel" Style="{StaticResource Navigation}" Click="DownloadClicked" ToolTip="搜索和下载模型  Ctrl+D">
+                        <DockPanel>
+                            <TextBlock x:Name="RailProgress" DockPanel.Dock="Right" Foreground="{StaticResource Primary}" FontSize="12"/>
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE896;" Margin="0,0,12,0"/>
+                            <TextBlock Text="下载模型"/>
+                        </DockPanel>
+                    </Button>
+                    <Button Style="{StaticResource Navigation}" x:Name="OpenModel" Click="PickClicked" ToolTip="选择本地 GGUF 文件  Ctrl+O">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE8B7;" Margin="0,0,12,0"/>
+                            <TextBlock Text="打开本地模型"/>
+                        </DockPanel>
+                    </Button>
+                    <Button x:Name="RecentModels" Click="RecentClicked" Style="{StaticResource Navigation}" ToolTip="最近使用的 GGUF">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Right" Text="&#xE76C;" Style="{StaticResource Glyph}" FontSize="11"/>
+                            <TextBlock Text="&#xE81C;" Style="{StaticResource Glyph}" Margin="0,0,12,0"/>
+                            <TextBlock Text="最近的模型"/>
+                        </DockPanel>
+                    </Button>
+                    <Button x:Name="PictureLaunch" Style="{StaticResource Navigation}" Click="PictureClicked" ToolTip="本机图像生成  Ctrl+I">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xEB9F;" Margin="0,0,12,0"/>
+                            <TextBlock Text="图像生成"/>
+                        </DockPanel>
+                    </Button>
+                    <Button x:Name="ApiLaunch" Style="{StaticResource Navigation}" Click="ApiClicked" ToolTip="OpenAI 兼容与 Agent 工具调用">
+                        <DockPanel>
+                            <TextBlock x:Name="ApiChip" DockPanel.Dock="Right" Foreground="#16735D" FontSize="12"/>
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE839;" Margin="0,0,12,0"/>
+                            <TextBlock Text="API 服务"/>
+                        </DockPanel>
+                    </Button>
+                    <Border Height="1" Background="{StaticResource Line}" Margin="7,15,7,16"/>
+                    <TextBlock Text="最近对话" Margin="9,0,0,9" Style="{StaticResource Hint}"/>
+                </StackPanel>
+                <Grid Grid.Row="3">
+                    <TextBlock x:Name="EmptyHistory" Text="还没有对话" Foreground="{StaticResource Faint}"
+                               FontSize="13" VerticalAlignment="Top" Margin="8,6"/>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly">
+                        <StackPanel x:Name="HistoryList"/>
+                    </ScrollViewer>
+                </Grid>
+                <StackPanel Grid.Row="4" Margin="0,10,0,14">
+                    <Border Height="1" Background="{StaticResource Line}" Margin="7,0,7,10"/>
+                    <Button x:Name="AppUpdates" Style="{StaticResource Navigation}" Click="UpdatesClicked" ToolTip="版本和更新">
+                        <DockPanel>
+                            <Ellipse x:Name="UpdateDot" DockPanel.Dock="Right" Fill="{StaticResource Primary}" Width="7" Height="7" Visibility="Collapsed"/>
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE895;" Margin="0,0,12,0"/>
+                            <TextBlock Text="应用更新" FontSize="13"/>
+                        </DockPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+        <Grid Grid.Column="1" Grid.ColumnSpan="2" Margin="18,0,4,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Button x:Name="NavToggle" Style="{StaticResource IconButton}" shell:WindowChrome.IsHitTestVisibleInChrome="True" Content="&#xE700;"
+                    Click="RailClicked" ToolTip="显示或隐藏侧栏" AutomationProperties.Name="切换侧栏"/>
+            <TextBlock Grid.Column="1" x:Name="PageTitle" Margin="10,0,16,0" FontSize="13" Foreground="{StaticResource Quiet}"
+                       Text="新对话" TextTrimming="CharacterEllipsis"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                <Button x:Name="ToolbarHub" Click="DownloadClicked" ToolTip="下载模型  Ctrl+D" Visibility="Collapsed"
+                        Foreground="{StaticResource Primary}" Padding="9,6" Margin="0,0,6,0">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Style="{StaticResource Glyph}" Text="&#xE896;" FontSize="14" Margin="0,0,6,0"/>
+                        <TextBlock x:Name="ToolbarProgress" Text="下载模型" FontSize="12"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="ToolbarPictures" Click="PictureClicked" Padding="9,5" Visibility="Collapsed" Content="图像生成"
+                        Foreground="{StaticResource Primary}" FontSize="12" ToolTip="本机图像生成  Ctrl+I"/>
+                <Button x:Name="ToolbarApi" Click="ApiClicked" Padding="9,5" Margin="0,0,4,0" Visibility="Collapsed" Content="API 服务"
+                        Foreground="{StaticResource Primary}" FontSize="12" ToolTip="OpenAI 兼容与 Agent 工具调用"/>
+                <Button x:Name="ToolbarUpdates" Style="{StaticResource IconButton}" Visibility="Collapsed" Click="UpdatesClicked"
+                        ToolTip="应用更新" Content="&#xE895;" AutomationProperties.Name="应用更新"/>
+                <Button x:Name="ToolbarSettings" Style="{StaticResource IconButton}" ToolTip="推理设置  Ctrl+," Click="OptionsClicked"
+                        Content="&#xE713;" Margin="0,0,12,0" AutomationProperties.Name="切换推理设置"/>
+                <Border Width="1" Height="16" Background="{StaticResource Line}" Margin="0,0,7,0"/>
+                <Button Style="{StaticResource Caption}" Content="&#xE921;" Click="MinClicked" AutomationProperties.Name="最小化"/>
+                <Button Style="{StaticResource Caption}" Content="&#xE922;" Click="MaxClicked" x:Name="Maximize" AutomationProperties.Name="最大化或还原"/>
+                <Button Style="{StaticResource Caption}" Content="&#xE8BB;" Click="CloseClicked" AutomationProperties.Name="关闭"/>
+            </StackPanel>
+        </Grid>
+        <Border Grid.Column="1" Grid.ColumnSpan="2" Grid.Row="0" Height="1" Background="{StaticResource Line}" VerticalAlignment="Bottom"/>
+        <Grid Grid.Column="1" Grid.Row="1" Margin="0" x:Name="ChatArea">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid Margin="24,15,24,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <Button Click="PickClicked" Padding="6,4" HorizontalAlignment="Left" HorizontalContentAlignment="Left"
+                        ToolTip="更换模型" x:Name="ModelMenu" MaxWidth="540">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Style="{StaticResource Glyph}" FontSize="11" Text="&#xE70D;" Margin="10,1,0,0"/>
+                        <TextBlock x:Name="ModelName" Text="选择模型" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                </Button>
+                <Border Grid.Column="1" Padding="10,5" CornerRadius="14" Background="#F5F6FA" x:Name="StatusChip" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="#9AA3B5" Margin="0,0,7,0"/>
+                        <TextBlock x:Name="StatusText" FontSize="12" Foreground="{StaticResource Quiet}" Text="未载入"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+            <Grid Grid.Row="1" Margin="0,6,0,0">
+                <ScrollViewer x:Name="ChatScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              ScrollChanged="ChatScrolled" PanningMode="VerticalOnly">
+                    <StackPanel Margin="30,14,30,8" MaxWidth="850" x:Name="Messages"/>
+                </ScrollViewer>
+                <StackPanel x:Name="Welcome" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="470" Margin="18,0,18,16">
+                    <TextBlock x:Name="WelcomeTitle" Text="从一个本地模型开始" FontSize="28" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="WelcomeText" Text="把 GGUF 文件拖到这里，或从电脑中选择。" FontSize="14"
+                               TextWrapping="Wrap" TextAlignment="Center" Margin="0,12,0,22" Foreground="{StaticResource Quiet}"/>
+                    <WrapPanel x:Name="WelcomeActions" HorizontalAlignment="Center">
+                        <Button x:Name="WelcomeDownload" Style="{StaticResource Action}" Click="DownloadClicked" Padding="20,11" Margin="4">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Spark}" Fill="White" Stretch="Fill" Width="18" Height="17" Margin="0,0,9,0"/>
+                                <TextBlock Text="下载模型" Foreground="White"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="WelcomePick" Style="{StaticResource Outline}" Click="PickClicked" Padding="18,11" Margin="4">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Glyph}" Text="&#xE8B7;" Margin="0,0,8,0"/>
+                                <TextBlock Text="打开本地文件"/>
+                            </StackPanel>
+                        </Button>
+                    </WrapPanel>
+                    <Button x:Name="ResumeModel" HorizontalAlignment="Center" Style="{StaticResource LinkButton}" Click="ResumeClicked"
+                            Visibility="Collapsed" Margin="0,14,0,0" Padding="9,6" AutomationProperties.Name="打开上次使用的模型">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="上次使用" FontSize="13" Foreground="{StaticResource Quiet}" Margin="0,0,10,0"/>
+                            <TextBlock x:Name="LastName" MaxWidth="280" FontSize="13" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Text="&#xE76C;" Style="{StaticResource Glyph}" FontSize="11" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Button>
+                    <WrapPanel x:Name="Examples" HorizontalAlignment="Center" Visibility="Collapsed">
+                        <Button Style="{StaticResource Outline}" FontSize="13" Margin="4" Content="解释一个概念" Click="ExampleClicked" Tag="用一个生活中的例子解释什么是引力波。"/>
+                        <Button Style="{StaticResource Outline}" FontSize="13" Margin="4" Content="帮我写点东西" Click="ExampleClicked" Tag="帮我写一段简洁、自然的文字，内容是"/>
+                        <Button Style="{StaticResource Outline}" FontSize="13" Margin="4" Content="制定计划" Click="ExampleClicked" Tag="给我制定一个循序渐进的学习计划，目标是"/>
+                    </WrapPanel>
+                </StackPanel>
+                <Button x:Name="JumpButton" Style="{StaticResource IconButton}" Content="&#xE74B;" Click="JumpClicked" ToolTip="回到底部"
+                        Background="White" BorderBrush="{StaticResource Line}" VerticalAlignment="Bottom" Margin="0,0,0,8" Visibility="Collapsed"/>
+            </Grid>
+            <Border Grid.Row="2" x:Name="Alert" CornerRadius="9" Background="#FFF1EB" Visibility="Collapsed"
+                    Margin="26,6,26,6" Padding="12,7">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="&#xE8BB;" Style="{StaticResource IconButton}" Click="Dismiss" ToolTip="关闭提示"/>
+                    <TextBlock TextWrapping="Wrap" FontSize="13" Foreground="#954927" x:Name="AlertText" VerticalAlignment="Center"/>
+                </DockPanel>
+            </Border>
+            <Grid Grid.Row="3" Margin="25,10,25,0" MaxWidth="880">
+                <Border x:Name="Composer" CornerRadius="16" BorderThickness="1" BorderBrush="#D9DDEA" Background="White">
+                    <Border.Effect><DropShadowEffect BlurRadius="15" ShadowDepth="3" Color="#202456" Opacity="0.075"/></Border.Effect>
+                </Border>
+                <Grid Margin="17,13,13,12">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="38"/></Grid.RowDefinitions>
+                    <Grid Margin="1,0,1,9">
+                        <TextBlock x:Name="Placeholder" Text="输入消息…" Margin="3,1" VerticalAlignment="Top" TextWrapping="Wrap"
+                                   Foreground="{StaticResource Faint}" IsHitTestVisible="False" FontSize="15"/>
+                        <TextBox x:Name="Input" Style="{StaticResource Plain}" MinHeight="48" MaxHeight="142" AcceptsReturn="True"
+                                 VerticalScrollBarVisibility="Auto" TextChanged="InputChanged" PreviewKeyDown="EditorKey" AutomationProperties.Name="输入消息"/>
+                    </Grid>
+                    <DockPanel Grid.Row="1">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Action}" Padding="13,0" Width="78"
+                                x:Name="Send" Click="SendClicked" IsEnabled="False" ToolTip="发送  Enter">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="SendLabel" Text="发送" Foreground="White" FontSize="14"/>
+                                <TextBlock x:Name="SendGlyph" Text="&#xE74A;" Foreground="White" Style="{StaticResource Glyph}" Margin="6,0,0,0" FontSize="13"/>
+                            </StackPanel>
+                        </Button>
+                        <Button DockPanel.Dock="Left" x:Name="ModeButton" Click="ShowMode" Padding="7,6" Margin="-6,0,4,0"
+                                ToolTip="切换推理方式" Foreground="{StaticResource Quiet}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="ModeIcon" Style="{StaticResource Glyph}" Text="&#xE7F8;" FontSize="15"/>
+                                <TextBlock x:Name="ModeLabel" Text="电脑本地" Foreground="{StaticResource Quiet}" Margin="6,0,0,0" FontSize="12"/>
+                            </StackPanel>
+                        </Button>
+                        <TextBlock x:Name="RunHint" FontSize="12" Foreground="{StaticResource Quiet}" TextTrimming="CharacterEllipsis" Margin="3,0,8,0"/>
+                    </DockPanel>
+                </Grid>
+            </Grid>
+            <TextBlock Grid.Row="4" Foreground="{StaticResource Faint}" FontSize="12" Text="Enter 发送    ·    Shift + Enter 换行"
+                       HorizontalAlignment="Center" Margin="0,10,0,14"/>
+        </Grid>
+        <Border Grid.Column="2" Grid.Row="1" Background="#FBFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1,0,0,0" x:Name="OptionsPane">
+            <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                <DockPanel Margin="21,16,12,10">
+                    <Button Style="{StaticResource IconButton}" DockPanel.Dock="Right" Content="&#xE89F;" Click="OptionsClicked" ToolTip="收起设置"/>
+                    <TextBlock Text="推理设置" Style="{StaticResource Heading}"/>
+                </DockPanel>
+                <ScrollViewer Grid.Row="1" x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Margin="21,4,20,20" x:Name="Settings">
+                        <TextBlock x:Name="ApiLockHint" Text="API 运行中。关闭服务后可更换模型和调整参数。" Foreground="{StaticResource Primary}"
+                                   Style="{StaticResource Hint}" Visibility="Collapsed" Margin="0,0,0,12"/>
+                        <TextBlock Text="推理引擎" Style="{StaticResource Label}"/>
+                        <Border Style="{StaticResource Segment}">
+                            <UniformGrid Columns="2">
+                                <RadioButton x:Name="StellaEngine" Content="StellaLink" IsChecked="True" Checked="EngineChanged"
+                                             ToolTip="支持分层协同和存储辅助 KV"/>
+                                <RadioButton x:Name="LlamaEngine" Content="llama.cpp" Checked="EngineChanged"
+                                             ToolTip="内置 llama.cpp，直接打开本地 GGUF"/>
+                            </UniformGrid>
+                        </Border>
+                        <TextBlock x:Name="EngineHint" Visibility="Collapsed" Style="{StaticResource Hint}" Margin="0,7,0,0"/>
+                        <TextBlock Text="运行方式" Style="{StaticResource Label}" Margin="0,14,0,7"/>
+                        <Border Style="{StaticResource Segment}">
+                            <UniformGrid Columns="2">
+                                <RadioButton x:Name="Local" Content="电脑本地" IsChecked="True" Checked="ModeChanged"/>
+                                <RadioButton x:Name="Shared" Content="分层协同" Checked="ModeChanged"/>
+                            </UniformGrid>
+                        </Border>
+                        <StackPanel x:Name="SharePanel" Visibility="Collapsed" Margin="0,13,0,0">
+                            <TextBlock Text="在手机的局域网 API 中开启 Windows 分层协同，两端选择同一份 GGUF。" Style="{StaticResource Hint}"/>
+                            <Grid Margin="0,15,0,6">
+                                <TextBlock Text="手机服务地址" Style="{StaticResource Label}" Margin="0"/>
+                                <Button HorizontalAlignment="Right" Content="粘贴" Style="{StaticResource LinkButton}" Tag="url" Click="Paste"/>
+                            </Grid>
+                            <TextBox x:Name="PhoneUrl" MaxLength="180" ToolTip="例如 https://192.168.1.10:8080/v1" AutomationProperties.Name="手机服务地址"/>
+                            <DockPanel Margin="0,11,0,5">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource LinkButton}" Content="粘贴" Tag="key" Click="Paste"/>
+                                <TextBlock Text="访问密钥" Style="{StaticResource Label}" Margin="0"/>
+                            </DockPanel>
+                            <PasswordBox x:Name="PhoneKey" MaxLength="96" ToolTip="密钥只保存在当前窗口" AutomationProperties.Name="访问密钥"/>
+                            <DockPanel Margin="0,10,0,5">
+                                <Button DockPanel.Dock="Right" Content="粘贴" Tag="pin" Style="{StaticResource LinkButton}" Click="Paste"/>
+                                <Button DockPanel.Dock="Right" Content="导入 PEM" Style="{StaticResource LinkButton}" Click="PickCert"/>
+                                <TextBlock Text="证书指纹" Style="{StaticResource Label}" Margin="0"/>
+                            </DockPanel>
+                            <TextBox x:Name="Pin" MaxLength="150" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12"
+                                     ToolTip="当前服务证书的 SHA-256" AutomationProperties.Name="证书 SHA-256 指纹"/>
+                            <TextBlock Text="服务重启后请更新指纹。密钥不写入磁盘。" Style="{StaticResource Hint}" Margin="0,6,0,15"/>
+                            <Border Background="#F1F0FB" CornerRadius="10" Padding="12,12">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <TextBlock x:Name="RightLabel" DockPanel.Dock="Right" Text="手机" Foreground="#267975" FontSize="13" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="LeftLabel" Text="电脑" FontSize="13" Foreground="{StaticResource Primary}" FontWeight="SemiBold"/>
+                                    </DockPanel>
+                                <Slider Margin="0,9,0,4" x:Name="Cut" Minimum="1" Maximum="27" Value="14" SmallChange="1" LargeChange="1"
+                                            TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="CutChanged"
+                                            IsMoveToPointEnabled="True" AutomationProperties.Name="电脑执行的层数"/>
+                                    <TextBlock x:Name="LayerEstimate" Style="{StaticResource Hint}" Text="打开模型后可调整分界点"/>
+                                </StackPanel>
+                            </Border>
+                            <Button Style="{StaticResource Outline}" x:Name="Probe" Click="ProbeClicked" Content="验证连接和分层" Margin="0,10,0,0"/>
+                            <TextBlock x:Name="RemoteStatus" Style="{StaticResource Hint}" Margin="0,7,0,0"/>
+                        </StackPanel>
+                        <Border Style="{StaticResource Rule}"/>
+                        <TextBlock Text="电脑计算设备" Style="{StaticResource Label}"/>
+                        <Border Style="{StaticResource Segment}">
+                            <UniformGrid Columns="4">
+                                <RadioButton x:Name="Gpu" Content="自动" ToolTip="优先 CUDA，其次 Vulkan，无法加速时使用 CPU"
+                                             IsChecked="True" Checked="DeviceChanged"/>
+                                <RadioButton x:Name="Cuda" Content="CUDA" ToolTip="优先使用 NVIDIA CUDA" Checked="DeviceChanged"/>
+                                <RadioButton x:Name="Vulkan" Content="Vulkan" ToolTip="使用 Vulkan，跳过 CUDA" Checked="DeviceChanged"/>
+                                <RadioButton x:Name="Cpu" Content="CPU" ToolTip="仅使用 CPU" Checked="DeviceChanged"/>
+                            </UniformGrid>
+                        </Border>
+                        <TextBlock x:Name="DeviceHint" Text="正在检测显卡…" Style="{StaticResource Hint}" Margin="0,8,0,0"/>
+                        <Border Style="{StaticResource Rule}" Margin="0,15,0,11"/>
+                        <Grid x:Name="TokenFields" IsEnabled="False">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <Button x:Name="UseMaximum" DockPanel.Dock="Right" Content="用上限" Style="{StaticResource LinkButton}"
+                                            Click="UseMaximumClicked" ToolTip="使用 GGUF 声明的最大上下文"/>
+                                    <TextBlock Text="上下文" FontSize="13" FontWeight="SemiBold"/>
+                                </DockPanel>
+                                <Grid>
+                                    <TextBox x:Name="Context" MaxLength="8" TextChanged="ContextChanged" LostKeyboardFocus="ContextCommitted"
+                                             AutomationProperties.Name="上下文 token 数"/>
+                                    <TextBlock x:Name="AutoContext" Margin="11,0,0,0" FontSize="12" Foreground="{StaticResource Quiet}"
+                                               Text="跟随模型" IsHitTestVisible="False"/>
+                                </Grid>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <DockPanel Margin="0,0,0,6">
+                                    <Button x:Name="UseRemaining" DockPanel.Dock="Right" Content="按剩余" Style="{StaticResource LinkButton}"
+                                            Click="UseRemainingClicked" ToolTip="使用扣除输入和历史记录后的剩余空间"/>
+                                    <TextBlock Text="单次输出" FontSize="13" FontWeight="SemiBold"/>
+                                </DockPanel>
+                                <Grid>
+                                    <TextBox x:Name="Limit" MaxLength="8" TextChanged="ContextChanged" ToolTip="0 表示使用剩余上下文" AutomationProperties.Name="输出 token 上限"/>
+                                    <TextBlock x:Name="AutoOutput" Margin="11,0,11,0" FontSize="12" Foreground="{StaticResource Quiet}"
+                                               Text="自动" IsHitTestVisible="False"/>
+                                </Grid>
+                            </StackPanel>
+                        </Grid>
+                        <WrapPanel x:Name="ContextChoices" Margin="0,5,0,0"/>
+                        <TextBlock x:Name="ContextHint" Style="{StaticResource Hint}" Margin="0,6,0,16"/>
+                        <StackPanel x:Name="StreamPanel" Visibility="Collapsed" Margin="0,12,0,4">
+                            <CheckBox x:Name="CudaAllLayers" Content="优先让 CUDA 计算所有层" IsChecked="True"
+                                      ToolTip="开启时由 CUDA 计算本机层。显存不足以容纳工作区时仍会回退。关闭后按整层分配，剩余层交给 CPU。"/>
+                            <TextBlock x:Name="StreamHint" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                        </StackPanel>
+                        <DockPanel x:Name="VramPanel" Margin="0,10,0,0" ToolTip="填 0 按驱动预算自动分配。上限包含权重、工作区和 GPU 侧 KV。">
+                            <TextBox DockPanel.Dock="Right" x:Name="Vram" Width="79" Text="0" MaxLength="7"
+                                     TextChanged="SettingsChanged" AutomationProperties.Name="显存预算 MiB"/>
+                            <TextBlock Text="显存预算 · MiB" FontSize="13"/>
+                            <TextBlock Text="0 自动" Style="{StaticResource Hint}" Margin="8,0,0,0"/>
+                        </DockPanel>
+                        <DockPanel Margin="0,8,0,0" ToolTip="0 按系统可用内存与提交额度自动计算。可指定 320 MiB 以上预算。系统文件缓存和驱动开销另计。">
+                            <TextBox DockPanel.Dock="Right" x:Name="Ram" Width="79" Text="0" MaxLength="7"
+                                     TextChanged="SettingsChanged" AutomationProperties.Name="内存预算 MiB"/>
+                            <TextBlock Text="内存预算 · MiB" FontSize="13"/>
+                            <TextBlock Text="0 自动" Style="{StaticResource Hint}" Margin="8,0,0,0"/>
+                        </DockPanel>
+                        <StackPanel x:Name="KvPanel" Margin="0,14,0,0">
+                            <TextBlock Text="CPU 侧 KV 缓存" Style="{StaticResource Label}"/>
+                            <Border Style="{StaticResource Segment}">
+                                <UniformGrid Columns="3">
+                                    <RadioButton x:Name="AutoKv" Content="自动" IsChecked="True" Checked="StorageChanged"/>
+                                    <RadioButton x:Name="RamKv" Content="仅内存" Checked="StorageChanged"/>
+                                    <RadioButton x:Name="Disk" Content="用磁盘" Checked="StorageChanged"/>
+                                </UniformGrid>
+                            </Border>
+                            <TextBlock x:Name="KvHint" Style="{StaticResource Hint}" Margin="0,8,0,0"/>
+                        </StackPanel>
+                        <Border Style="{StaticResource Rule}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="CPU 线程" Style="{StaticResource Label}"/>
+                                <TextBox x:Name="Threads" MaxLength="3" AutomationProperties.Name="CPU 线程数"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="温度" Style="{StaticResource Label}"/>
+                                <TextBox x:Name="Temperature" Text="0.45" MaxLength="6" ToolTip="0 至 2，0 为贪心采样" AutomationProperties.Name="采样温度"/>
+                            </StackPanel>
+                        </Grid>
+                        <StackPanel x:Name="CachePanel" Visibility="Collapsed" Margin="0,14,0,0">
+                            <CheckBox x:Name="AutoExperts" Content="自动分配内存专家缓存" IsChecked="True"
+                                      ToolTip="用内存缓存显存外的专家，新对话可复用。显存中的专家由显存预算控制。"/>
+                            <StackPanel x:Name="ExpertLimit" Visibility="Collapsed" Margin="0,10,0,0">
+                                <TextBlock Text="专家缓存上限  ·  MiB" Style="{StaticResource Label}"/>
+                                <TextBox x:Name="Cache" Text="512" MaxLength="5" AutomationProperties.Name="专家缓存 MiB" ToolTip="填 0 关闭，加载时根据可用内存缩减过高的上限。"/>
+                            </StackPanel>
+                        </StackPanel>
+                        <CheckBox x:Name="Thinking" Content="思考模式" Margin="0,19,0,0" ToolTip="打开支持思考开关的模型后可用"/>
+                        <Border Style="{StaticResource Rule}"/>
+                        <DockPanel>
+                            <Button x:Name="Unload" Style="{StaticResource LinkButton}" DockPanel.Dock="Right" Click="UnloadClicked" Content="卸载" Visibility="Collapsed"/>
+                            <TextBlock Text="当前模型" FontSize="13" FontWeight="SemiBold"/>
+                        </DockPanel>
+                        <TextBlock x:Name="ModelDetail" Style="{StaticResource Hint}" Text="尚未打开文件" Margin="0,8,0,0"/>
+                        <TextBlock x:Name="Backend" Style="{StaticResource Hint}" Text="发送消息时加载模型" Margin="0,6,0,0"/>
+                        <StackPanel x:Name="Allocation" Visibility="Collapsed" Margin="0,12,0,0">
+                            <TextBlock x:Name="ComputeLayers" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock Text="权重存放位置" FontSize="13" FontWeight="SemiBold" Margin="0,12,0,0"/>
+                            <Grid Height="6" Margin="0,8,0,5">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition x:Name="GpuShare"/><ColumnDefinition x:Name="RamShare"/><ColumnDefinition x:Name="FileShare"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Background="#8067DA" CornerRadius="3,0,0,3"/>
+                                <Border Grid.Column="1" Background="#329989"/>
+                                <Border Grid.Column="2" Background="#D8A04C" CornerRadius="0,3,3,0"/>
+                            </Grid>
+                            <TextBlock x:Name="GpuAmount" Style="{StaticResource Hint}" Foreground="#6754C2"/>
+                            <TextBlock x:Name="RamAmount" Style="{StaticResource Hint}" Foreground="#237669"/>
+                            <TextBlock x:Name="FileAmount" Style="{StaticResource Hint}" Foreground="#946222"
+                                       ToolTip="未常驻显存和内存的权重。按需从 GGUF 读取，部分数据可能命中系统缓存。"/>
+                            <TextBlock x:Name="Capacity" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+        <local:ModelBrowser x:Name="Browser" Grid.Row="1" Grid.ColumnSpan="3" Visibility="Collapsed"/>
+        <local:ApiPanel x:Name="Api" Grid.Row="1" Grid.ColumnSpan="3" Visibility="Collapsed"/>
+        <local:PicturePanel x:Name="Pictures" Grid.Row="1" Grid.ColumnSpan="3" Visibility="Collapsed"/>
+        <local:UpdatePanel x:Name="Updates" Grid.Row="1" Grid.ColumnSpan="3" Visibility="Collapsed"/>
+    </Grid>
+    </Border>
+</Window>

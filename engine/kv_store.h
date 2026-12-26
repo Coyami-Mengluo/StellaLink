@@ -1,4 +1,7 @@
 #pragma once
+#ifdef _WIN32
+#include "windows_kv.h"
+#else
 #include "gguf.h"
 #include <cerrno>
 #include <cstring>
@@ -91,3 +94,4 @@ public:
     }
 };
 }
+#endif

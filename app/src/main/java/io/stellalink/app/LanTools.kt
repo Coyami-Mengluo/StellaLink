@@ -12,7 +12,7 @@ internal data class ApiToolCall(val id:String,val name:String,val arguments:Stri
 }
 internal enum class ToolFormat { QWEN, QWEN35, QWEN4, DEEP, LLAMA, GENERIC }
 internal fun Model.toolFormat()=when {
-    archCode==12 -> ToolFormat.QWEN4
+    qwen4 || chatKind==ChatKind.QWEN4 -> ToolFormat.QWEN4
     chatKind==ChatKind.DEEP -> ToolFormat.DEEP
     archCode in listOf(10,11) -> ToolFormat.QWEN35
     chatKind==ChatKind.LLAMA3 -> ToolFormat.LLAMA

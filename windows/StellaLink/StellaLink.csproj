@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <ApplicationIcon>StellaLink.ico</ApplicationIcon>
+    <AssemblyName>StellaLink</AssemblyName>
+    <Product>StellaLink</Product>
+    <Title>StellaLink</Title>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../StellaLink.Core/StellaLink.Core.csproj" />
+    <Resource Include="StellaLink.ico" />
+    <InternalsVisibleTo Include="UiChecks" />
+  </ItemGroup>
+</Project>

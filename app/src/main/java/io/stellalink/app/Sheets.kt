@@ -89,13 +89,17 @@ import java.util.Locale
 @Composable internal fun Preferences(state:Screen,studio:Studio,model:Model?=state.loaded,close:()->Unit) {
     val defaults=state.preferences(model)
     val initial=model?.let{defaults.forModel(it)} ?: defaults
+    var engine by rememberSaveable {mutableStateOf(initial.engine)}
+    var llamaGpu by rememberSaveable {mutableStateOf(defaults.llamaGpu && BuildConfig.LLAMA_VULKAN)}
+    val llama=engine==InferenceEngine.LLAMA
     var context by rememberSaveable {mutableStateOf(defaults.context.toString())}
     var gpuLimit by rememberSaveable {mutableStateOf(defaults.gpuKvLimit.toString())}
+    var gpuMemory by rememberSaveable {mutableStateOf(defaults.gpuMiB.toString())}
     var output by rememberSaveable {mutableStateOf(defaults.limit.toString())}
     var cache by rememberSaveable {mutableStateOf(defaults.cacheMiB.toString())}
     var cpu by rememberSaveable {mutableStateOf(defaults.threads.toString())}
-    var kv by rememberSaveable {mutableStateOf(initial.kvMode)}
-    var gpu by rememberSaveable {mutableIntStateOf(initial.gpu)}
+    var kv by rememberSaveable {mutableStateOf(defaults.kvMode)}
+    var gpu by rememberSaveable {mutableIntStateOf(if(initial.engine==InferenceEngine.LLAMA) defaults.gpu else initial.gpu)}
     var dotOnly by rememberSaveable {mutableStateOf(defaults.dotOnly)}
     var temp by rememberSaveable {mutableFloatStateOf(defaults.temperature)}
     var think by rememberSaveable {mutableStateOf(initial.thinking)}
@@ -105,12 +109,16 @@ import java.util.Locale
     val mib=cache.toIntOrNull()
     val contextError=if(tokens==0 || (tokens!=null && tokens>=64)) null else "输入至少 64，或填 0 使用模型上限"
     val gpuSlots=gpuLimit.toIntOrNull()
+    val gpuMib=gpuMemory.toIntOrNull()
+    val gpuMemoryError=if(!gpu.fullGpu || gpuMib==0 || (gpuMib!=null && gpuMib>=64)) null else "填 0 自动分配，或输入至少 64 MiB"
     val gpuError=if(!gpu.fullGpu || gpuSlots==0 || (gpuSlots!=null && gpuSlots>=64)) null else "填 0 自动分配，或输入至少 64 个位置"
     val outputError=if(count==null || count<0) "请输入 0 或正整数" else null
     val cpuError=if(threads==null || threads !in 1..cpuCount) "这台设备可选 1 到 $cpuCount 个线程" else null
     val cacheError=if(mib==null || mib< -1) "请输入 MiB 数值，或选择自动" else null
-    val valid=contextError==null && outputError==null && gpuError==null && cpuError==null && cacheError==null
-    val c=Config(tokens?:8192,count?:0,threads?:1,temp,think,mib?:0,gpu,kv,dotOnly,gpuSlots?.takeIf{it>=64}?:0)
+    val valid=contextError==null && outputError==null && cpuError==null &&
+        (llama || (gpuError==null && gpuMemoryError==null && cacheError==null))
+    val c=Config(tokens?:8192,count?:0,threads?:1,temp,think,mib?:defaults.cacheMiB,gpu,kv,dotOnly,
+        gpuSlots?.takeIf{it>=64}?:0,engine,llamaGpu,gpuMib?.takeIf{it>=64}?:0)
     Sheet(if(model==null) "默认推理设置" else "推理设置",close) {
         Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()).padding(bottom=12.dp),
             verticalArrangement=Arrangement.spacedBy(14.dp)) {
@@ -120,6 +128,31 @@ import java.util.Locale
                     Heading(model.title)
                     Hint("仅对此模型生效  ·  "+model.templateLabel+"  ·  上限 "+model.maxContext+" token")
                 }
+            }
+            Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                Heading("推理引擎")
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    for(item in InferenceEngine.entries) FilterChip(
+                        selected=engine==item,onClick={engine=item},
+                        enabled=item==InferenceEngine.LLAMA || model?.llamaOnly!=true,
+                        label={Text(item.label)}
+                    )
+                }
+                Hint(when {
+                    model?.llamaOnly==true -> "当前模型由内置 llama.cpp 识别，仅支持本机运行。"
+                    llama -> "内置 llama.cpp 1.2.0，KV 使用内存。分层协同请选 StellaLink。"
+                    else -> "可选 GPU 加速和存储辅助 KV，支持与 Windows 分层协同。"
+                })
+            }
+            if(llama) Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                Heading("计算路径")
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    FilterChip(!llamaGpu,{llamaGpu=false},label={Text("Arm CPU")})
+                    if(BuildConfig.LLAMA_VULKAN)
+                        FilterChip(llamaGpu,{llamaGpu=true},label={Text("Vulkan 全层 · 实验")})
+                }
+                Hint(if(llamaGpu) "加载时对照 CPU 校验，首次编译可能较慢。内存不足或校验失败时使用 CPU。"
+                    else "自动选择 Arm 指令集，权重从本地文件映射。")
             }
             Row(verticalAlignment=Alignment.CenterVertically) {
                 val canThink=model?.thoughtControl!=false
@@ -134,7 +167,7 @@ import java.util.Locale
                 }
                 Switch(checked=think && canThink,enabled=canThink,onCheckedChange={think=it})
             }
-            Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            if(!llama) Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
                 Heading("计算路径")
                 for(id in listOf(0,3,1,2)) {
                     val reason=pathIssue(id,model,state.hardware)
@@ -171,7 +204,7 @@ import java.util.Locale
             NumberChoice("单次输出上限","token",output,listOf("不限" to 0,"256" to 256,
                 "1K" to 1024,"4K" to 4096,"16K" to 16384),outputError){output=it}
             Hint("输出填 0 可持续生成，直至模型结束、用完剩余上下文或手动停止。输入和输出共用上下文。")
-            Column {
+            if(!llama) Column {
                 Heading("KV 缓存")
                 Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     for(mode in KvMode.entries) FilterChip(kv==mode,{kv=mode},
@@ -188,7 +221,10 @@ import java.util.Locale
                     KvMode.STORAGE -> "用手机存储保存 KV，保留计算工作区在内存。长文本会增加读写和耗时，释放模型后回收空间。"
                 })
             }
-            if(gpu.fullGpu) {
+            if(!llama && gpu.fullGpu) {
+                NumberChoice("GPU 共享内存预算","MiB",gpuMemory,listOf("自动" to 0,"512" to 512,"1 GiB" to 1024,
+                    "2 GiB" to 2048,"4 GiB" to 4096),gpuMemoryError){gpuMemory=it}
+                Hint("手机 GPU 和 CPU 共用内存。优先让 GPU 运行完整模型，放不下时，常规注意力模型可由 CPU 接手后面的层，按需读取权重。")
                 NumberChoice("GPU KV 缓存上限","token",gpuLimit,listOf("自动" to 0,"1K" to 1024,"4K" to 4096,
                     "8K" to 8192,"32K" to 32768),gpuError){gpuLimit=it}
                 Hint("填 0 按可用内存分配。到达上限后会保留已有上下文，由 CPU 继续生成。"+
@@ -196,7 +232,7 @@ import java.util.Locale
             }
             NumberChoice("CPU 线程","核",cpu,(listOf(2,4,6,8,cpuCount).distinct().filter{it<=cpuCount})
                 .map{it.toString() to it},cpuError){cpu=it}
-            if(state.hardware.contains("I8MM")) Column {
+            if(!llama && state.hardware.contains("I8MM")) Column {
                 Heading("CPU 输入加速")
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     FilterChip(!dotOnly,{dotOnly=false},label={Text("自动 · I8MM")})
@@ -204,7 +240,7 @@ import java.util.Locale
                 }
                 Hint("自动模式用 I8MM 成批处理输入，逐词生成使用 DotProd。")
             }
-            if(model==null || model.moe) {
+            if(!llama && (model==null || model.moe)) {
                 NumberChoice("MoE 专家内存缓存上限","MiB",cache,listOf("自动" to -1,"关闭" to 0,
                     "2 GiB" to 2048,"4 GiB" to 4096,"8 GiB" to 8192),cacheError){cache=it}
                 Hint("专家权重从原文件按需读取。自动模式使用剩余内存预算，手动上限超过可用内存时会调低。")
@@ -214,7 +250,7 @@ import java.util.Locale
                 Slider(value=temp,onValueChange={temp=it},steps=23,valueRange=0f..1.2f)
                 Hint("设为 0 时每步都选择概率最高的词。")
             }
-            if(model!=null && model.uri==state.loaded?.uri) Hint("修改上下文、缓存位置、线程或计算路径会重新加载模型，保留当前对话。")
+            if(model!=null && model.uri==state.loaded?.uri) Hint("切换引擎、上下文、缓存、线程或计算路径会重新加载模型，保留当前对话。")
         }
         if(model!=null && valid) {
             val proposed=model.copy(custom=c)
@@ -227,24 +263,30 @@ import java.util.Locale
             val summary="生效 ${effective.context} token  ·  预计内存 ${gib(plan.needed)}"+
                 (if(plan.storageBytes>0) "  ·  存储最多 ${gib(plan.storageBytes)}" else "")
             Hint(summary,Modifier.padding(top=9.dp),if(plan.fits) palette.primary else palette.error)
+            if(effective.llamaGpu && plan.fits && plan.gpuContext==0)
+                Hint("整模和缓存超出共享内存预算。此设置下将使用 CPU。")
             if(effective.gpu.fullGpu && plan.fits) Hint(when {
                 plan.gpuContext==0 -> "当前内存或缓存设置下将使用 CPU"
+                plan.gpuBytes>0 -> "GPU 预算 ${capacity(plan.gpuBytes)}，加载后显示分层结果。"
                 plan.gpuContext<effective.context -> "GPU 预计保留 ${plan.gpuContext} 个位置，超出后转到 CPU"
                 else -> "GPU 按需分配 KV，最多 ${plan.gpuContext} 个位置"
             })
-            if(model.moe) Hint("专家缓存预算 ${plan.cacheMiB} MiB  ·  加载时按可用内存调整")
+            if(!llama && model.moe) Hint("专家缓存预算 ${plan.cacheMiB} MiB  ·  加载时按可用内存调整")
             if(plan.issue!=null) Hint(plan.issue,color=palette.error)
             else if(!plan.storageFits) Hint("存储空间不足，请减小上下文。",color=palette.error)
-            else if(!plan.fits) Hint("超出预计内存预算，请选择存储辅助或减小上下文。",color=palette.error)
+            else if(!plan.fits) Hint(if(llama) "llama.cpp 内存不足，请缩短上下文。" else "超出预计内存预算，请选择存储辅助或减小上下文。",color=palette.error)
         }
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp),
             modifier=Modifier.padding(top=6.dp)) {
             if(model!=null) TextButton(enabled=!state.busy,onClick={studio.profile(model,null);close()}) {Text("跟随默认")}
             else TextButton(onClick={
                 val reset=Config()
+                engine=reset.engine
+                llamaGpu=reset.llamaGpu
                 context=reset.context.toString();output=reset.limit.toString()
                 cpu=reset.threads.toString();cache=reset.cacheMiB.toString()
                 gpu=reset.gpu;gpuLimit=reset.gpuKvLimit.toString();temp=reset.temperature;think=reset.thinking;kv=reset.kvMode;dotOnly=reset.dotOnly
+                gpuMemory=reset.gpuMiB.toString()
             }) {Text("恢复默认")}
             StarButton("应用设置",Modifier.weight(1f),enabled=valid && !state.busy) {
                 if(model==null) studio.settings(c) else studio.profile(model,c)

@@ -2,7 +2,17 @@
 
 StellaLink 0.7.0 提供 [Chat Completions](https://platform.openai.com/docs/api-reference/chat/create)、原生 OpenAI 函数调用和[模型列表](https://platform.openai.com/docs/api-reference/models/list)。客户端连接手机，推理和模型文件留在手机。使用手机生成的密钥即可，无需向外部推理平台申请密钥。
 
-## 连接步骤
+要让电脑直接提供聊天服务，请参阅 [Windows API 与 Agent 连接说明](windows-api.md)。
+
+## Windows 分层协同
+
+0.8.0 起可在手机端把局域网端口切换为分层协同模式。普通聊天 API 和分层服务互斥。请在 **设备 → 局域网 API** 打开 **Windows 分层协同**，在模型列表里指定兼容的 GGUF，选择手机 CPU 或 Vulkan 后启动。该模式单独建立 StellaLink 后段会话，保留原有聊天引擎设置。Windows 端选择 **分层协同** 和相同文件，核对服务地址、证书 SHA-256 指纹和密钥，再点 **验证连接和分层**。
+
+分层连接只用 HTTPS。Windows 在发送密钥前校验本次服务的证书指纹、IP 与有效期。双方核对单文件 SHA-256、层数、分界点、隐藏维度和上下文配置。握手完成后使用 `/v1/stella/layers` 的专用升级协议。电脑传输每批 FP32 隐藏向量，手机按位置连续运行后段层。需要预测时手机只返回最后一行，电脑执行输出投影和采样。中间向量具有隐私敏感性，请只连接可信设备。
+
+每个请求独立建立会话。模型或位置不匹配、非有限值、证书校验失败或生成中断线时，当前请求停止。手机端关闭服务会释放对应缓存。两端配置方法和限制见 [Windows 说明](../windows/README.md)。
+
+## 普通聊天 API 连接步骤
 
 1. 手机和客户端连接同一私人网络，确认能直接访问彼此。手机端支持有内网 IPv4 的 Wi-Fi 和有线网络。访客网络或路由器的设备隔离可能阻止连接。
 2. 在手机上进入 **模型 → 本地模型**，加载需要的模型。在 **设备 → 局域网 API → 设置局域网 API** 里检查端口并点 **开启服务**。服务默认关闭，端口预填 8080，可改为 1024 至 65535 中未占用的端口。
@@ -122,7 +132,7 @@ OpenAI SDK 使用 `client.chat.completions.create`。OpenCode、LangChain 等需
 | --- | --- |
 | Qwen3 / Qwen2.5 | system 中 tools，assistant 中 `<tool_call>{"name":…, "arguments":{…}}</tool_call>`，连续工具结果合并为 user 中多个 tool_response |
 | Qwen3.5 / MoE | 同样有 tools / tool_call / tool_response，但调用内部是 `<function=…>` 和 `<parameter=…>`，**不是 Qwen3 的 JSON 内文**；按 schema 区分字符串和其他 JSON 类型 |
-| Qwen4 / qwen4exp | 专用编码器：首条 system 含 reasoning effort 和 tools，紧凑 `<think></think>`，XML function/parameter 调用无额外分隔；结果使用独立 **tool 角色**，不沿用 Qwen3.5 的 user/tool_response。正文按官方 Unicode 正则预分词后交给自研字节 rank BPE，控制词元与用户文本分开。引擎与真机验证状态见 phone.md |
+| Qwen4 / qwen4exp | 专用编码器：首条 system 含 reasoning effort 和 tools，紧凑 `<think></think>`，XML function/parameter 调用无额外分隔；结果使用独立 **tool 角色**，不沿用 Qwen3.5 的 user/tool_response。正文按官方 Unicode 正则预分词后交给字节 rank BPE，控制词元与用户文本分开。引擎与真机验证状态见 phone.md |
 | DeepSeek V4.1 | 原生 `｜DSML｜ calls/invoke/parameter`，string 属性区分文本与 JSON；结果为 tool_result，system 使用模型控制词元 |
 | Llama 3 系列 | Meta JSON 模式 `{"name":…, "parameters":{…}}`，结果角色 ipython；不启用 Python 执行。不同尺寸/微调版能力不等 |
 | 其他已支持文本架构 | 保留家族聊天模板，加入明确的通用文本工具协议；不声称有原生工具训练支持 |

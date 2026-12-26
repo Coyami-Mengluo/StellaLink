@@ -37,7 +37,7 @@ import kotlin.concurrent.thread
 internal data class LanState(
     val starting:Boolean=false,val url:String="",val model:String="",
     val fingerprint:String="",val error:String?=null,val completed:Int=0,val external:Boolean=false,
-    val keyVersion:Int=0
+    val keyVersion:Int=0,val layers:Boolean=false
 ) {
     val running get()=url.isNotEmpty()
     val enabled get()=running || starting
@@ -76,8 +76,9 @@ internal class LanAccess(
     }
     fun cacheInvalidated()=onEnded()
 
-    @Synchronized fun start(model:String,port:Int,tls:Boolean) {
+    @Synchronized fun start(model:String,port:Int,tls:Boolean,worker:LayerWorker?=null) {
         if(current!=null) return
+        require(worker==null || tls) {"分层推理需要 HTTPS"}
         if(port !in 1024..65535) {
             mutable.value=LanState(error="端口范围为 1024 至 65535")
             return
@@ -86,14 +87,14 @@ internal class LanAccess(
             mutable.value=LanState(error="无法读取或生成访问密钥，请检查存储空间。")
             return
         }
-        val server=LanHost(this,model,port,tls,initialSecret=secret)
+        val server=LanHost(this,model,port,tls,initialSecret=secret,worker=worker)
         if(!LanService.live.compareAndSet(null,server)) {
             mutable.value=LanState(error="已有局域网服务运行，请先关闭。")
             server.close()
             return
         }
         current=server
-        mutable.value=LanState(starting=true,model=model)
+        mutable.value=LanState(starting=true,model=model,layers=worker!=null)
         try {
             val intent=Intent(app,LanService::class.java).putExtra("session",server.id)
             check(app.startForegroundService(intent)!=null)
@@ -151,7 +152,8 @@ internal class LocalLink(val network:Network,val address:Inet4Address,val prefix
 }
 
 internal class LanHost(private val owner:LanAccess,val model:String,private val port:Int,private val tls:Boolean,
-    private val queueTimeoutMs:Long=60_000,initialSecret:String="") {
+    private val queueTimeoutMs:Long=60_000,initialSecret:String="",val worker:LayerWorker?=null) {
+    init {require(worker==null || tls)}
     val id=UUID.randomUUID().toString()
     val created=System.currentTimeMillis()/1000
     private val done=AtomicBoolean()
@@ -191,6 +193,7 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
     internal fun updateSecret(next:String):ApiCall?=synchronized(gate) {
         if(closed) return@synchronized null
         credential=Credential(next,credential.version+1)
+        worker?.cancel(credential.version)
         // Old queued requests never ran: return 401 before any SSE 200.
         waiting.forEach {call->
             waitingTimers.remove(call)?.cancel(false)
@@ -372,7 +375,7 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
         if(!link.matches(cm.getLinkProperties(link.network)) || !LocalLink.local(cm.getNetworkCapabilities(link.network)))
             return close("网络已变化，请重新开启。")
         owner.ready(this,LanState(url=(if(tls) "https://" else "http://")+authority+"/v1",model=model,
-            fingerprint=fingerprint))
+            fingerprint=fingerprint,layers=worker!=null))
         while(!closed) {
             val peer=socket.accept()
             if(closed || !link.contains(peer.inetAddress)) {
@@ -402,6 +405,7 @@ internal class LanHost(private val owner:LanAccess,val model:String,private val 
 
     fun close(error:String?=null) {
         if(!done.compareAndSet(false,true)) return
+        worker?.cancel()
         val queuedSockets=synchronized(gate) {
             (waiting.mapNotNull {it.transport}+listOfNotNull(active.get()?.takeUnless{it.admitted}?.transport)).toSet().also {
                 waiting.forEach {call->

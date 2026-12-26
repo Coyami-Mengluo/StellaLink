@@ -82,17 +82,28 @@ data class Model(
 val cpuCount get()=Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
 enum class KvMode(val label:String) { AUTO("自动"), RAM("内存"), STORAGE("内存 + 存储") }
+enum class InferenceEngine(val label:String) { STELLA("StellaLink"), LLAMA("llama.cpp") }
 data class Config(val context: Int = 8192, val limit: Int = 0, val threads: Int = minOf(6,cpuCount),
                   val temperature: Float = 0.45f, val thinking: Boolean = false, val cacheMiB: Int = 1536,
                   val gpu: Int = 0, val kvMode:KvMode=KvMode.AUTO, val dotOnly:Boolean=false,
-                  val gpuKvLimit:Int=0)
+                  val gpuKvLimit:Int=0, val engine:InferenceEngine=InferenceEngine.STELLA,
+                  val llamaGpu:Boolean=false,val gpuMiB:Int=0)
 
 fun Config.forModel(model:Model):Config {
     val tokens=if(context==0) model.maxContext else context.coerceAtMost(model.maxContext)
     // An old global GPU preference must not silently opt a 233 GB model
     // into a new experimental path. Its own explicit settings may do so.
     val conservative=model.deep && model.custom==null
+    val selected=when {
+        model.llamaOnly -> InferenceEngine.LLAMA
+        conservative -> InferenceEngine.STELLA
+        else -> engine
+    }
+    if(selected==InferenceEngine.LLAMA) return copy(context=tokens,limit=limit.coerceAtMost(tokens),
+        thinking=thinking && model.thoughtControl,gpu=0,kvMode=KvMode.RAM,cacheMiB=0,
+        dotOnly=false,gpuKvLimit=0,engine=selected,llamaGpu=llamaGpu && BuildConfig.LLAMA_VULKAN,gpuMiB=0)
     return copy(context=tokens,limit=limit.coerceAtMost(tokens),
+        engine=selected,llamaGpu=false,
         thinking=thinking && model.thoughtControl && !conservative,
         gpu=if(conservative || model.pathIssue(gpu)!=null) 0 else gpu)
 }
@@ -143,13 +154,29 @@ fun Context.memory(): Memory {
 
 data class Allocation(val base: Long,val cacheMiB: Int,val budget: Long,
                       val storageBytes:Long=0,val storageFits:Boolean=true,val streaming:Boolean=false,
-                      val gpuContext:Int=0,val issue:String?=null) {
+                      val gpuContext:Int=0,val issue:String?=null,val gpuBytes:Long=0) {
     val needed get()=base+cacheMiB*MiB
     val fits get()=issue==null && needed<=budget && storageFits
 }
 
 fun Model.allocation(settings: Config,memory: Memory): Allocation {
     val config=settings.forModel(this)
+    if(config.engine==InferenceEngine.LLAMA) {
+        // llama.cpp mmaps weights, but uses a full in-memory KV allocation.
+        // Never report StellaLink disk KV or its expert cache as active here.
+        val rounded=(config.context.toLong()+255)/256*256
+        val fixed=384*MiB+recurrentBytes+minOf(size,layerBudget.coerceAtLeast(64*MiB))
+        if(rounded<=0 || perToken<=0 || fixed<0 || perToken>(Long.MAX_VALUE-fixed)/rounded)
+            return Allocation(0,0,memory.usable,issue="无法估算 llama.cpp 缓存，请重新检查模型。")
+        val cpu=fixed+perToken*rounded
+        val overhead=640*MiB+minOf(size,maxOf(layerBudget,headBytes,64*MiB))+recurrentBytes
+        // CPU and GPU share physical memory. If the full model does not fit,
+        // keep the mapped CPU route and explain why when loading.
+        val fitsGpu=config.llamaGpu && overhead in 1..memory.usable &&
+            size in 1..(memory.usable-overhead) && perToken*rounded<=memory.usable-overhead-size
+        return if(fitsGpu) Allocation(size+overhead+perToken*rounded,0,memory.usable,gpuContext=config.context)
+            else Allocation(cpu,0,memory.usable,streaming=true)
+    }
     if(qwen4) return qwen4Allocation(config,memory)
     if(config.gpu.fullGpu) {
         // Weight bytes, one extra layer during growth, at most 16 × 32
@@ -157,7 +184,8 @@ fun Model.allocation(settings: Config,memory: Memory): Allocation {
         val fixed=shared+320*MiB+2*recurrentBytes
         val step=perToken+perToken/maxOf(1,kvLayers)+2048
         val requested=if(config.gpuKvLimit==0) config.context else minOf(config.context,config.gpuKvLimit)
-        val slots=((memory.usable-fixed)/step).coerceIn(0L,requested.toLong()).toInt()
+        val userLimit=if(config.gpuMiB>0) config.gpuMiB*MiB else memory.usable
+        val slots=((minOf(memory.usable,userLimit)-fixed)/step).coerceIn(0L,requested.toLong()).toInt()
         val cpuKv=perToken*config.context
         val canStore=memory.storage>=cpuKv+512*MiB
         if(slots>=64) {
@@ -170,6 +198,19 @@ fun Model.allocation(settings: Config,memory: Memory): Allocation {
             // must still fit once it owns the complete remaining prefix.
             val ramNeed=maxOf(gpuNeed,shared+recurrentBytes+256*MiB+cpuKv)
             if(ramNeed<=memory.usable) return Allocation(ramNeed,0,memory.usable,gpuContext=slots)
+        }
+        // A phone uses one physical heap for CPU and Vulkan. Reserve the CPU
+        // window and its KV first. Only the balance can hold GPU layers.
+        if(!moe && kvLayers==layers && recurrentBytes==0L && layers>1 && layerBudget in 1..shared) {
+            val fixedCpu=256*MiB+layerBudget
+            val disk=config.kvMode==KvMode.STORAGE || (config.kvMode==KvMode.AUTO && canStore &&
+                fixedCpu+cpuKv+minOf(userLimit,shared+64*MiB)>memory.usable)
+            val cpu=fixedCpu+if(disk) 16*MiB else cpuKv
+            val gpuBudget=minOf(userLimit,memory.usable-cpu)
+            if(gpuBudget>=64*MiB && requested>=64) {
+                return Allocation(cpu+gpuBudget,0,memory.usable,if(disk) cpuKv else 0L,
+                    !disk || canStore,streaming=true,gpuContext=requested,gpuBytes=gpuBudget)
+            }
         }
         return allocation(config.copy(gpu=0),memory)
     }
@@ -287,7 +328,9 @@ internal class Library(private val ctx: Context) {
         prefs.getFloat("temp",0.45f),prefs.getBoolean("thinking",false),
         prefs.getInt("cache",1536),prefs.getInt("projection",0).coerceIn(0,4),
         KvMode.entries.getOrElse(prefs.getInt("kvMode",0)){KvMode.AUTO},prefs.getBoolean("dotOnly",false),
-        prefs.getInt("gpuKvLimit",0).takeIf{it>=64}?:0)
+        prefs.getInt("gpuKvLimit",0).takeIf{it>=64}?:0,
+        InferenceEngine.entries.getOrElse(prefs.getInt("inferenceEngine",0)){InferenceEngine.STELLA},
+        prefs.getBoolean("llamaGpu",false),prefs.getInt("gpuMiB",0).takeIf{it>=64}?:0)
 
     fun configure(c:Config) {
         prefs.edit {
@@ -295,6 +338,8 @@ internal class Library(private val ctx: Context) {
                 .putFloat("temp",c.temperature).putBoolean("thinking",c.thinking)
                 .putInt("cache",c.cacheMiB).putInt("projection",c.gpu).putInt("kvMode",c.kvMode.ordinal)
                 .putBoolean("dotOnly",c.dotOnly).putInt("gpuKvLimit",c.gpuKvLimit)
+                .putInt("inferenceEngine",c.engine.ordinal).putBoolean("llamaGpu",c.llamaGpu)
+                .putInt("gpuMiB",c.gpuMiB)
         }
     }
     fun inspect(uri:Uri,downloaded:Boolean=false):Model {

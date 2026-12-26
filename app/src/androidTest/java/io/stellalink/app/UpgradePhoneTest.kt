@@ -35,9 +35,12 @@ class UpgradePhoneTest {
         for(m in models) library.withFile(m.uri) { assertEquals(m.size,it.statSize) }
         val file=File(app.noBackupFilesDir,"chats-v1.json")
         val chats=if(file.isFile) digest(file.readBytes()) else "none"
-        val settings=library.config().toString()
-        val index=models.joinToString("\n"){ it.json().toString() }
-        return digest((app.applicationInfo.uid.toString()+"\n"+settings+"\n"+index+"\n"+chats).toByteArray())
+        // Hash the persisted representation. A new defaulted Config property
+        // changes toString() even when the on-disk preferences are identical.
+        val saved=app.getSharedPreferences("launch",0).all.toSortedMap().entries.joinToString("\n") {
+            it.key+"="+digest(it.value.toString().toByteArray())
+        }
+        return digest((app.applicationInfo.uid.toString()+"\n"+saved+"\n"+chats).toByteArray())
     }
     @Test fun beforeUpgrade() {
         assumeTrue(args.getString("upgrade")=="record")

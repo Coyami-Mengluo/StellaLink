@@ -65,11 +65,12 @@ import androidx.compose.ui.unit.sp
                     Column(Modifier.weight(1f)) {
                         val source=when {
                             model.custom!=null -> "单独设置"
-                            model.deep && (state.config.gpu!=0 || state.config.thinking) -> "保守默认"
+                            model.deep && (state.config.gpu!=0 || state.config.thinking ||
+                                state.config.engine!=InferenceEngine.STELLA) -> "保守默认"
                             else -> "跟随默认"
                         }
                         Hint(model.family+"  ·  "+source)
-                        Hint(pathLabel(effective.gpu)+if(model.thoughtControl) {
+                        Hint(effective.engine.label+"  ·  "+effective.computeLabel+if(model.thoughtControl) {
                             if(effective.thinking) "  ·  思考开" else "  ·  思考关"
                         } else "")
                     }
@@ -87,9 +88,11 @@ import androidx.compose.ui.unit.sp
                         Hint("每层从 ${model.experts} 个专家中激活 ${model.top} 个")
                     }
                     if(model.deep) Hint("实验版  ·  纯文本  ·  按层读取权重，生成速度较慢。")
-                    Hint((if(model.deep) "单文件" else "常用权重 ${gib(model.shared)}")+
+                    if(effective.engine==InferenceEngine.STELLA)
+                        Hint((if(model.deep) "单文件" else "常用权重 ${gib(model.shared)}")+
                         "  ·  缓存上限 ${if(loaded) state.activeCache else plan.cacheMiB} MiB")
-                } else Hint(if(plan.streaming) "稠密模型  ·  按层读取权重" else "稠密模型  ·  按文件映射读取权重")
+                } else if(effective.engine==InferenceEngine.STELLA)
+                    Hint(if(plan.streaming) "稠密模型  ·  按层读取权重" else "稠密模型  ·  按文件映射读取权重")
                 Hint("上下文 ${effective.context} token  ·  "+
                     if(plan.storageBytes>0) "KV 存储最多 ${gib(plan.storageBytes)}" else "KV 使用内存")
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
@@ -161,23 +164,30 @@ import androidx.compose.ui.unit.sp
             Heading("当前运行")
             Fact("模型",model?.title ?: state.loading?.title ?: "未加载")
             if(model!=null) {
-                Fact("选择路径",pathLabel(if(model.deep && model.custom==null) 0 else state.preferences(model).gpu))
-                Fact("执行路径",state.backend)
                 val config=state.effective(model)
+                Fact("推理引擎",config.engine.label)
+                Fact("选择路径",config.computeLabel)
+                Fact("执行路径",state.backend)
                 Fact("上下文","${config.context} token")
                 Fact("单次输出",if(config.limit==0) "按剩余上下文" else "最多 ${config.limit} token")
                 Fact("CPU 线程",config.threads.toString())
                 val storage=(state.allocation?.storageBytes ?: 0L)>0
                 val gpu=state.backend.startsWith("Vulkan · 全层")
                 Fact("KV 位置",when {
+                    config.engine==InferenceEngine.LLAMA && state.backend.startsWith("Vulkan") -> "GPU 共享内存"
+                    state.backend.startsWith("Vulkan") && state.backend.contains("+ CPU") ->
+                        if(storage) "GPU 共享内存 + CPU 存储辅助" else "GPU 与 CPU 共享内存"
                     gpu && storage -> "GPU 按需扩容，超出预算转存储"
                     gpu -> "GPU 按需扩容"
                     storage -> "内存 + 存储"
                     else -> "内存"
                 })
-                if(config.gpu.fullGpu) Fact("GPU KV 设置",if(config.gpuKvLimit==0) "自动" else "${config.gpuKvLimit} token")
+                if(config.gpu.fullGpu) {
+                    Fact("GPU 共享内存预算",if(config.gpuMiB==0) "自动" else "${config.gpuMiB} MiB")
+                    Fact("GPU KV 设置",if(config.gpuKvLimit==0) "自动" else "${config.gpuKvLimit} token")
+                }
                 Fact("KV 缓存上限","${model.perToken*config.context/MiB} MiB")
-                if(model.moe) Fact("专家缓存上限","${state.activeCache} MiB")
+                if(model.moe && config.engine==InferenceEngine.STELLA) Fact("专家缓存上限","${state.activeCache} MiB")
             }
             if(state.streaming || state.stage==Stage.LAN) {
                 Fact("输入","${state.processed} / ${state.prompt}")
@@ -196,7 +206,11 @@ import androidx.compose.ui.unit.sp
                 Fact("生成速度",generationRate(last.speed))
                 Fact("单步延迟 P95","${decimal(last.p95)} ms")
             }
-            if(last.gpuCalls>0) Fact(if(state.loaded?.let{state.effective(it).gpu.fullGpu}==true) "全层 GPU 提交" else "GPU 输出层",
+            if(last.gpuCalls>0) Fact(when {
+                state.backend.contains("llama.cpp") -> "GPU 计算批次"
+                state.loaded?.let{state.effective(it).gpu.fullGpu}==true -> "Vulkan 提交"
+                else -> "GPU 输出层"
+            },
                 "${last.gpuCalls} 次")
             if(last.calls>0) {
                 Fact("专家缓存命中","${decimal(100.0*last.hits/last.calls)}%")

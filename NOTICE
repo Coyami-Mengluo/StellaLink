@@ -34,11 +34,47 @@ Model names identify compatibility. No checkpoint, model output, device
 identifier or signing key is part of the source distribution. Model files and
 associated data are subject to their respective upstream license terms.
 
-The self-developed Qwen4 CPU execution follows the published qwen4exp model
+The StellaLink Qwen4 CPU implementation follows the published qwen4exp model
 specification and was checked against the MIT-licensed ggml-org/llama.cpp
 reference (962e7fd9a5a23501c02f6e3f36b02622f70566a3). The mathematical
 translation in engine/q4_*.cpp runs on StellaLink's own loader, quantization,
-thread pool, matrix kernels and expert cache. No llama.cpp/GGML runtime,
-submodule or inference library is linked or packaged. See the existing
-engine/third_party/LICENSE.ggml for the reference-source MIT notice.
+thread pool, matrix kernels and expert cache.
 https://github.com/ggml-org/llama.cpp/blob/962e7fd9a5a23501c02f6e3f36b02622f70566a3/src/models/qwen4exp.cpp
+
+The selectable llama.cpp engine uses llama.cpp and GGML at revision
+7b923e60af99239b876f33c192b736623ab573cf (v1.2.0). Copyright (c) 2023-2026
+The ggml authors. MIT license, see engine/third_party/LICENSE.ggml and
+the licenses directory of the application package.
+https://github.com/ggml-org/llama.cpp/tree/7b923e60af99239b876f33c192b736623ab573cf
+
+The Vulkan module uses Vulkan-Headers, Shaderc, glslang, SPIRV-Tools and
+SPIRV-Headers. See LICENSE.shaderc, LICENSE.jsonhpp and the Khronos notice
+above. Android builds use Vulkan-Headers v1.4.372 under Apache-2.0.
+
+Windows packages use the LLVM-MinGW runtime and LLVM OpenMP. See
+windows/licenses and the notices included with the Windows application.
+When installed, NVIDIA CUDA runtime and cuBLAS binaries are separate
+components subject to the NVIDIA CUDA Toolkit license, not Apache-2.0:
+https://docs.nvidia.com/cuda/eula/index.html
+The StellaLink CUDA path uses the NVIDIA driver supplied by the system.
+
+Local image generation uses stable-diffusion.cpp by leejet and contributors
+(MIT, 0a45f1ec4c4dde81ac8fe1b231bed42756498649) and its GGML fork
+(26f3353cd91d165d3668419079b8e79e33454747). Android builds adapt model
+paths for the system document picker. Windows builds use the upstream
+CUDA and Vulkan binaries for the same release in separate worker folders.
+https://github.com/leejet/stable-diffusion.cpp/tree/0a45f1ec4c4dde81ac8fe1b231bed42756498649
+https://github.com/leejet/ggml/tree/26f3353cd91d165d3668419079b8e79e33454747
+See engine/third_party/LICENSE.sd, LICENSE.sd-ggml and the included
+licenses for nlohmann/json, zip, miniz, stb, cpp-httplib, Darts-clone,
+Oniguruma and utf8proc. See windows/licenses for the additional CUTLASS,
+BoringSSL, libwebp and libwebm notices supplied by upstream.
+
+The Windows distribution includes .NET, Windows Desktop and ASP.NET Core
+runtime components by the .NET Foundation and contributors. See the
+Microsoft runtime licenses and third-party notices in the licenses folder.
+The Windows installer is built with Inno Setup by Jordan Russell and
+Martijn Laan. https://jrsoftware.org/isinfo.php
+
+No model weights are included. Model licenses are separate from the
+StellaLink source license.

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <InternalsVisibleTo Include="Checks" />
+    <InternalsVisibleTo Include="StellaLink" />
+    <EmbeddedResource Include="UpdatePublicKey.txt" LogicalName="StellaLink.UpdatePublicKey" />
+    <None Include="$(NativeDir)/image/**/*.dll;$(NativeDir)/image/**/StellaImage.exe"
+          Link="image/%(RecursiveDir)%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(NativeDir)/stella_native.dll" Link="stella_native.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <StellaModule Include="ggml-base.dll;ggml.dll;libomp.dll;llama.dll;ggml-cpu-x64.dll;ggml-cpu-haswell.dll;ggml-cpu-alderlake.dll;ggml-vulkan.dll" />
+    <StellaModule Include="ggml-cuda.dll;cublas64_13.dll;cublasLt64_13.dll;cudart64_13.dll" />
+    <None Include="@(StellaModule->'$(NativeDir)/llama/%(Identity)')" Link="llama/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

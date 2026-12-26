@@ -20,9 +20,6 @@ from urllib.parse import urlsplit
 
 
 def agent(ticket: dict, complex_request: bool = False) -> None:
-    import httpx
-    from openai import OpenAI
-
     url = urlsplit(ticket["url"])
     ip = ipaddress.IPv4Address(url.hostname)
     if (url.scheme != "https" or url.path != "/v1" or url.username or not url.port
@@ -40,6 +37,14 @@ def agent(ticket: dict, complex_request: bool = False) -> None:
             raise ValueError("Expected a different client IP")
     finally:
         probe.close()
+    agent_cycles(ticket, ctx, complex_request)
+
+
+def agent_cycles(ticket: dict, ctx: ssl.SSLContext, complex_request: bool) -> None:
+    """Send the same OpenAI SDK conversation to a verified phone or Windows test endpoint."""
+    import httpx
+    from openai import OpenAI
+
     tools = [{"type": "function", "function": {
         "name": "lookup_weather", "description": "Read current weather and observation code for a city",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},

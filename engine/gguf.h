@@ -5,6 +5,9 @@
 #include <unordered_map>
 #include <vector>
 #include <span>
+#ifdef _WIN32
+#include <atomic>
+#endif
 
 namespace stella {
 using byte = uint8_t;
@@ -21,6 +24,12 @@ struct Mapped {
     int fd = -1;
     const byte *base = nullptr;
     size_t size = 0, mappedSize = 0;
+#ifdef _WIN32
+    void *direct=nullptr;
+    mutable std::atomic<uint64_t> directBytes{0};
+    void enableDirect();
+    bool readExpert(const uint64_t *offsets,const size_t *sizes,byte *out) const;
+#endif
     explicit Mapped(int source,size_t maximumMapping=SIZE_MAX);
     // Borrowed index bytes for remote validation. Payload offsets are
     // checked against the advertised file size but never dereferenced.

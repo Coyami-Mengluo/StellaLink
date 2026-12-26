@@ -53,7 +53,7 @@ import java.util.Locale
     val inRepo=results.repo!=null
     val currentList=if(inRepo) filesList else modelList
     val scope=rememberCoroutineScope()
-    LaunchedEffect(results.submitted,results.hub,results.latest,results.gguf) {modelList.scrollToItem(0)}
+    LaunchedEffect(results.submitted,results.hub,results.latest,results.gguf,results.images) {modelList.scrollToItem(0)}
     LaunchedEffect(results.repo,results.filter) {filesList.scrollToItem(0)}
     LaunchedEffect(task?.id) { if(task!=null) currentList.scrollToItem(0) }
     var pending by remember {mutableStateOf<ChoiceFile?>(null)}
@@ -98,7 +98,8 @@ import java.util.Locale
                 if(s.submitted.isBlank() && s.error==null && !s.working) item {
                     Panel {
                         Heading("搜索公开仓库")
-                        Hint("输入模型名、作者/仓库名，或粘贴公开仓库链接。选择仓库后，可以按文件名或量化版本筛选 GGUF。")
+                        Hint(if(s.images) "输入模型名或粘贴公开仓库链接。支持 GGUF 和完整的 SafeTensors。分组件模型需分别下载主模型、编码器和 VAE。"
+                            else "输入模型名、作者/仓库名，或粘贴公开仓库链接。选择仓库后，可以按文件名或量化版本筛选 GGUF。")
                         HorizontalDivider(color=palette.outlineVariant)
                         Hint("搜索词将发送给所选平台。对话内容始终留在手机上。")
                     }
@@ -121,8 +122,10 @@ import java.util.Locale
                 }
                 if(!s.working && s.error==null && choices.isEmpty()) item {
                     Panel {
-                        Heading(if(s.files.isEmpty()) "仓库没有 GGUF 文件" else "没有匹配的文件")
-                        Hint(if(s.files.isEmpty()) "当前支持 GGUF 格式。请返回选择其他仓库。" else "请更换文件名或量化类型的关键词。")
+                        Heading(if(s.files.isEmpty()) "仓库没有可用文件" else "没有匹配的文件")
+                        Hint(if(s.files.isNotEmpty()) "请更换文件名或量化类型的关键词。"
+                            else if(s.images) "生图支持 GGUF 和完整的 SafeTensors 文件。"
+                            else "对话支持 GGUF 格式。请返回选择其他仓库。")
                     }
                 }
                 items(choices,key={it.identity}) { file ->
@@ -176,6 +179,12 @@ import java.util.Locale
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement=Arrangement.spacedBy(7.dp),verticalAlignment=Alignment.CenterVertically) {
+            for(images in listOf(false,true)) FilterChip(selected=s.images==images,onClick={
+                if(s.images!=images) {
+                    d.imageMode(images)
+                    if(s.submitted.isNotBlank()) d.search()
+                }
+            },label={Text(if(images)"生图" else "对话",fontSize=13.sp)})
             for(hub in Hub.entries) FilterChip(selected=s.hub==hub,onClick={
                 if(hub!=s.hub) d.configure(hub=hub)
             },label={Text(hub.label,fontSize=13.sp)})
@@ -221,7 +230,7 @@ private fun number(n:Long)=NumberFormat.getIntegerInstance(Locale.US).format(n)
             Tool(Mark.Refresh,"刷新文件",!s.working) {d.open(repo)}
         }
         Row(verticalAlignment=Alignment.CenterVertically) {
-            Hint(repo.hub.label+"  ·  "+s.files.size+" 个 GGUF 选项",Modifier.weight(1f))
+            Hint(repo.hub.label+"  ·  "+s.files.size+(if(s.images)" 个生图文件" else " 个 GGUF 选项"),Modifier.weight(1f))
             TextButton(onClick={runCatching {browser.openUri(repo.web)}.onFailure{studio.message("无法打开仓库链接")}}) {
                 Text("仓库主页")
                 Symbol(Mark.Right,palette.primary,16.dp)
@@ -331,7 +340,7 @@ private fun number(n:Long)=NumberFormat.getIntegerInstance(Locale.US).format(n)
         }
     }
     LaunchedEffect(file.identity) {
-        if(file.complete && unmeteredWifi()) verify(true)
+        if(!file.image && file.complete && unmeteredWifi()) verify(true)
     }
     DisposableEffect(manual,automatic) {
         onDispose {
@@ -352,7 +361,9 @@ private fun number(n:Long)=NumberFormat.getIntegerInstance(Locale.US).format(n)
                 if(!fits) Hint("可用空间不足，请为系统保留部分空间。",color=palette.error)
                 if(duplicate) Hint("本地模型中有同名文件。继续会另存一份，保留原文件。",color=palette.error)
                 if(!file.verifiedSource) Hint("仓库未提供完整 SHA-256，只能检查文件格式和大小。",color=palette.error)
-                if(loading) {
+                if(file.image) {
+                    Hint("下载后检查文件格式。请选择与生图类型匹配的组件，文件格式相同也可能属于不同架构。")
+                } else if(loading) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     Hint("正在读取索引，核对架构、词表和量化格式…")
                 } else {
@@ -375,6 +386,25 @@ private fun number(n:Long)=NumberFormat.getIntegerInstance(Locale.US).format(n)
     var wifi by rememberSaveable(task.id,task.wifiOnly){mutableStateOf(task.wifiOnly)}
     var count by rememberSaveable(task.id,task.connections){mutableIntStateOf(task.connections)}
     val ready=task.phase==Phase.READY
+    var chooseSlot by remember(task.id) {mutableStateOf(false)}
+    if(chooseSlot) {
+        val picture by studio.pictures.state.collectAsStateWithLifecycle()
+        val mode=picture.draft.mode
+        AlertDialog(onDismissRequest={chooseSlot=false},containerColor=palette.surface,title={Heading("选择生图用途")},
+            text={Column(Modifier.verticalScroll(rememberScrollState())) {
+                Hint(task.choice.name)
+                Hint(mode.label, color=palette.primary)
+                for(slot in listOf(ImageSlot.MAIN)+mode.extras) {
+                    TextButton(onClick={
+                        studio.pictures.file(slot,android.net.Uri.parse(task.uri),downloaded=true)
+                        chooseSlot=false
+                        studio.navigate(Page.IMAGE)
+                    },enabled=!picture.running,modifier=Modifier.fillMaxWidth()) {
+                        Text("用作"+mode.slotLabel(slot))
+                    }
+                }
+            }},confirmButton={TextButton(onClick={chooseSlot=false}) {Text("取消")}})
+    }
     Panel {
         Row(verticalAlignment=Alignment.CenterVertically) {
             Text(task.label,Modifier.weight(1f),fontWeight=FontWeight.SemiBold,fontSize=16.sp,
@@ -398,7 +428,15 @@ private fun number(n:Long)=NumberFormat.getIntegerInstance(Locale.US).format(n)
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
             when {
                 ready -> {
-                    if(task.detail.isEmpty()) Hint("正在检查模型兼容性…")
+                    if(task.detail.isEmpty()) Hint("正在检查模型文件…")
+                    else if(task.choice.image) TextButton(onClick={
+                        val selection=task.choice
+                        if(selection.repo.id.equals("stabilityai/sd-turbo",true)) {
+                            val mode=if('/' in selection.path) PictureMode.TURBO_UNET else PictureMode.TURBO
+                            if(mode!=studio.pictures.state.value.draft.mode) studio.pictures.select(mode)
+                        }
+                        chooseSlot=true
+                    }) {Text("用于生图")}
                     else TextButton(onClick={studio.catalog()}) {Text("查看本地模型")}
                 }
                 task.active -> {

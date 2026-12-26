@@ -72,7 +72,7 @@ class LanPhoneTest {
             Log.i("StellaLinkTest","API model loaded")
             if(filename==qwen4) {
                 val backend=studio.state.value.backend
-                assertTrue("Qwen4 must use the self-developed C++ route: $backend",backend.startsWith("Stella Qwen4 CPU / ") && backend.contains("native HC+QSA+PLE"))
+                assertTrue("Qwen4 must use the StellaLink C++ route: $backend",backend.startsWith("Stella Qwen4 CPU / ") && backend.contains("native HC+QSA+PLE"))
                 Log.i("StellaLinkTest","Qwen4 native route verified: $backend")
                 if(InstrumentationRegistry.getArguments().getString("qwen4_storage")=="yes") {
                     assertTrue("Qwen4 must actually open the native storage route",backend.contains("KV storage + QSA pools"))

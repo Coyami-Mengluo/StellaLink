@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#include "windows_vulkan.h"
+#endif
 
 namespace stella::vk {
 inline void result(VkResult status, const char *action) {

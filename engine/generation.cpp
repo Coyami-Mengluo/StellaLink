@@ -42,6 +42,15 @@ Usage generateText(const Options &opt,const Tokenizer &tokenizer,std::vector<int
                    Floats &logits,std::atomic_bool &cancel,const std::vector<int> &prompt,
                    int limit,float temp,uint32_t seed,const Stream &emit,const Step &forward,
                    Usage &usage,float topP) {
+    return generateTokens(opt,[&](int id){return tokenizer.stop(id);},
+        [&](int id)->std::string_view{return tokenizer.decode(id);},prefix,logits,cancel,prompt,limit,temp,seed,
+        emit,forward,usage,topP);
+}
+
+Usage generateTokens(const Options &opt,const StopToken &stop,const Piece &piece,std::vector<int> &prefix,
+                     Floats &logits,std::atomic_bool &cancel,const std::vector<int> &prompt,
+                     int limit,float temp,uint32_t seed,const Stream &emit,const Step &forward,
+                     Usage &usage,float topP) {
     check(!prompt.empty() && prompt.size()<size_t(opt.context),
           "对话已占用 "+std::to_string(prompt.size())+" 个 token，超出当前上下文。请新建对话或缩短输入。");
     check(limit>=0 && temp>=0 && temp<=2 && topP>=0 && topP<=1,"生成参数超出范围");
@@ -67,12 +76,12 @@ Usage generateText(const Options &opt,const Tokenizer &tokenizer,std::vector<int
         for(int i=0;i<maxTokens;i++) {
             checkpoint();
             int id=sample(logits,temp,topP,rng);
-            if(tokenizer.stop(id)) {usage.ended=true;break;}
+            if(stop(id)) {usage.ended=true;break;}
             if(i==0) usage.first=elapsed(start);
             else {latency.push_back(elapsed(last));usage.decode=elapsed(start)-usage.first;}
             last=Clock::now();
             usage.generated++;
-            emit(tokenizer.decode(id),usage.prompt,usage);
+            emit(piece(id),usage.prompt,usage);
             checkpoint();
             if(i+1<maxTokens) forward(std::span<const int>(&id,1),true,usage);
         }

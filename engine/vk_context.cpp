@@ -3,6 +3,9 @@
 namespace stella::vk {
 
 void Context::open(bool graph,uint64_t maxBytes,bool wantStats,Compute mode) {
+#ifdef _WIN32
+    loadSystemVulkan();
+#endif
     limit=maxBytes;
     const bool dense=mode!=Compute::Standard;
     uint32_t api=VK_API_VERSION_1_3;
@@ -22,8 +25,19 @@ void Context::open(bool graph,uint64_t maxBytes,bool wantStats,Compute mode) {
     check(count>0,"No Vulkan device");
     std::vector<VkPhysicalDevice> list(count);
     result(vkEnumeratePhysicalDevices(instance,&count,list.data()),"GPU list");
+#ifdef _WIN32
+    // Windows hybrid laptops often enumerate the integrated adapter first.
+    std::stable_partition(list.begin(),list.end(),[](VkPhysicalDevice hw) {
+        VkPhysicalDeviceProperties info{};
+        vkGetPhysicalDeviceProperties(hw,&info);
+        return info.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    });
+#endif
     for(auto hw:list) {
         vkGetPhysicalDeviceProperties(hw,&caps);
+#ifdef _WIN32
+        if(caps.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
+#endif
         if(caps.apiVersion<(dense?VK_API_VERSION_1_1:VK_API_VERSION_1_3)) continue;
         vkGetPhysicalDeviceQueueFamilyProperties(hw,&count,nullptr);
         std::vector<VkQueueFamilyProperties> families(count);
@@ -39,6 +53,33 @@ void Context::open(bool graph,uint64_t maxBytes,bool wantStats,Compute mode) {
     check(physical!=nullptr,dense?"找不到 Vulkan 1.1 计算队列":"Vulkan 1.3 queue unavailable");
     const bool v13Available=std::min(caps.apiVersion,api)>=VK_API_VERSION_1_3;
     vkGetPhysicalDeviceMemoryProperties(physical,&heaps);
+#ifdef _WIN32
+    auto budget=info<VkPhysicalDeviceMemoryBudgetPropertiesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+    auto memory=info<VkPhysicalDeviceMemoryProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2);
+    uint32_t extCount=0;
+    if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&extCount,nullptr)==VK_SUCCESS) {
+        std::vector<VkExtensionProperties> available(extCount);
+        if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&extCount,available.data())==VK_SUCCESS &&
+           std::any_of(available.begin(),available.end(),[](auto &e){
+               return !strcmp(e.extensionName,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+           })) {
+            memory.pNext=&budget;
+            vkGetPhysicalDeviceMemoryProperties2(physical,&memory);
+        }
+    }
+    uint64_t remaining=0;
+    for(uint32_t i=0;i<heaps.memoryHeapCount;i++) {
+        if(!(heaps.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        auto bytes=heaps.memoryHeaps[i].size;
+        if(memory.pNext && budget.heapBudget[i]) {
+            auto used=std::min(budget.heapUsage[i],budget.heapBudget[i]);
+            bytes=std::min(bytes,budget.heapBudget[i]-used);
+        }
+        remaining=std::max(remaining,bytes);
+    }
+    limit=std::min(limit,remaining*4/5);
+    check(limit>=64ull<<20,"可用显存不足");
+#endif
     std::vector<const char*> extensions;
     auto v13=info<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     auto v12=info<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);

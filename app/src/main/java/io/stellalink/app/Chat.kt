@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
                 Dot(palette.secondary)
                 Hint(when {
                     state.stopping -> "正在停止局域网请求…"
+                    state.layerStatus.isNotEmpty() -> state.layerStatus
                     state.generated>0 -> "局域网推理  ·  已生成 "+state.generated+" token"
                     state.prompt>0 -> "局域网推理  ·  处理输入 "+state.processed+" / "+state.prompt
                     else -> "局域网设备正在使用模型"
@@ -87,6 +88,7 @@ import androidx.compose.ui.unit.sp
         CircularProgressIndicator(Modifier.size(32.dp),strokeWidth=3.dp)
         Hint(when(state.stage){
             Stage.LAN->"手机正在为其他设备生成回答"
+            Stage.IMAGE->"正在生成图片"
             Stage.CHECKING->"正在读取模型信息"
             Stage.OPENING->"正在加载 ${state.loading?.title.orEmpty()}"
             else->"正在释放模型"

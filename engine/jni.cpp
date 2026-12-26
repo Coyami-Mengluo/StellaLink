@@ -1,4 +1,6 @@
 #include "engine.h"
+#include "llama_session.h"
+#include <bit>
 #include "q4_engine.h"
 #include "deep.h"
 #include "reader.h"
@@ -89,9 +91,21 @@ jlongArray inspection(JNIEnv *env,deep::Archive &&w) {
 }
 BRIDGE(jlongArray,inspect)(JNIEnv *env,jobject,jint fd) {
     try {
-        if(q4Candidate(fd)) return inspection(env,q4::Layout(fd));
-        if(deepCandidate(fd)) return inspection(env,deep::Archive({&fd,1},deep::Open::Inspect));
-        return inspection(env,Weights(fd,true));
+        try {
+            if(q4Candidate(fd)) return inspection(env,q4::Layout(fd));
+            if(deepCandidate(fd)) return inspection(env,deep::Archive({&fd,1},deep::Open::Inspect));
+            return inspection(env,Weights(fd,true));
+        } catch(const std::runtime_error &reason) {
+            try {
+                auto values=compat::inspect(fd).fields();
+                std::vector<jlong> fields(values.begin(),values.end());
+                auto arr=env->NewLongArray(jsize(fields.size()));
+                if(arr) env->SetLongArrayRegion(arr,0,jsize(fields.size()),fields.data());
+                return arr;
+            } catch(const std::exception &other) {
+                throw std::runtime_error(std::string(reason.what())+" · "+other.what());
+            }
+        }
     } catch(const std::exception &e){failure(env,e);return nullptr;}
 }
 
@@ -120,24 +134,76 @@ BRIDGE(jstring,formats)(JNIEnv *env,jobject) {
     for(auto f:stella::formats) s+=std::to_string(f.id)+"="+f.name+"\n";
     return env->NewStringUTF(s.c_str());
 }
+BRIDGE(jlong,openLlama)(JNIEnv *env,jobject,jint fd,jint context,jint threads,jlong budget,jint chat,jboolean gpu) {
+    try {
+        check(budget>0,"无效的内存预算");
+        Options opt;
+        opt.context=context;opt.threads=threads;opt.memoryLimit=uint64_t(budget);
+        return registerSession(compat::open(fd,opt,chat,gpu?3:0));
+    } catch(const std::exception &e){failure(env,e);return 0;}
+}
 BRIDGE(jlong,open)(JNIEnv *env,jobject,jint fd,jint context,jint threads,jint cache,
-                   jlong budget,jint gpu,jint scratch,jboolean streamWeights,jboolean dotOnly,jint gpuContext) {
+                   jlong budget,jint gpu,jint scratch,jboolean streamWeights,jboolean dotOnly,jint gpuContext,
+                   jlong gpuBytes) {
     try {
         Options opt;
         opt.context=context;opt.threads=threads;opt.cacheMiB=cache;
-        check(gpu>=0 && gpu<=4 && budget>0,"无效的设备配置或内存预算");
+        check(gpu>=0 && gpu<=4 && budget>0 && gpuBytes>=0 && gpuBytes<=budget,"无效的设备配置或内存预算");
         opt.memoryLimit=budget;opt.gpu=gpu==4?Offload::Dense:static_cast<Offload>(gpu);
         opt.portable=gpu==4;
         opt.kvFd=scratch;
         opt.streamWeights=streamWeights;
         if(dotOnly) opt.batchKernel=BatchKernel::Dot;
         opt.gpuContext=gpuContext;
+        opt.gpuLimit=uint64_t(gpuBytes);
         opt.batch=16;
         if(q4Candidate(fd)) return registerSession(std::make_shared<q4::TextEngine>(fd,opt));
         if(deepCandidate(fd)) return registerSession(
             std::make_shared<deep::TextEngine>(std::span<const int>(&fd,1),opt));
         return registerSession(std::make_shared<Engine>(fd,opt));
     } catch(const std::exception &e) {failure(env,e);return 0;}
+}
+BRIDGE(jlongArray,openSuffix)(JNIEnv *env,jobject,jint fd,jint context,jint threads,jint cache,
+                    jlong budget,jint scratch,jint cut,jint layers,jint dim,jboolean gpu,jboolean portable) {
+    try {
+        check(budget>=320ll<<20 && cut>0 && cut<layers,"分层参数或内存预算无效");
+        Options opt;
+        opt.context=context;opt.threads=threads;opt.cacheMiB=cache;opt.memoryLimit=budget;
+        opt.streamWeights=true;opt.kvFd=scratch;opt.cut=cut;opt.suffix=true;opt.batch=16;
+        if(gpu) {
+            opt.gpu=Offload::Dense;opt.gpuContext=context;opt.portable=portable;
+            opt.gpuLimit=uint64_t(budget)-(256ull<<20);
+        }
+        auto worker=std::make_shared<Engine>(fd,opt);
+        check(worker->weights().layers==layers && worker->weights().dim==dim,"模型层数或宽度已变化");
+        jlongArray out=env->NewLongArray(3);
+        if(!out) return nullptr;
+        jlong fields[]={registerSession(worker),jlong(worker->weightBytes()),jlong(worker->sessionKvBytes())};
+        env->SetLongArrayRegion(out,0,3,fields);
+        if(env->ExceptionCheck()) {
+            std::lock_guard lock(guard);
+            sessions.erase(fields[0]);
+            return nullptr;
+        }
+        return out;
+    } catch(const std::exception &e) {failure(env,e);return nullptr;}
+}
+BRIDGE(void,suffixStep)(JNIEnv *env,jobject,jlong id,jint pos,jint count,jbyteArray input,jbyteArray output) {
+    try {
+        static_assert(std::endian::native==std::endian::little && sizeof(float)==4);
+        auto worker=std::dynamic_pointer_cast<Engine>(acquire(id));
+        check(worker && count>=1 && count<=16 && input && output,"后段请求无效");
+        const int width=worker->weights().dim;
+        const int size=width*count,returned=env->GetArrayLength(output);
+        check(env->GetArrayLength(input)==size*4 && (returned==0 || returned==width*4),
+              "后段向量长度不匹配");
+        Floats rows(size),last(returned/4);
+        env->GetByteArrayRegion(input,0,size*4,reinterpret_cast<jbyte*>(rows.data()));
+        if(env->ExceptionCheck()) return;
+        worker->suffixStep(pos,count,rows,last);
+        if(returned) env->SetByteArrayRegion(output,0,returned,reinterpret_cast<jbyte*>(last.data()));
+    } catch(const Cancelled &) {failure(env,std::runtime_error("已停止分层推理"));}
+      catch(const std::exception &e) {failure(env,e);}
 }
 BRIDGE(jstring,backend)(JNIEnv *env,jobject,jlong id) {
     try {return env->NewStringUTF(acquire(id)->backend().c_str());}

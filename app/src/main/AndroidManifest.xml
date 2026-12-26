@@ -31,6 +31,8 @@
             android:foregroundServiceType="dataSync" />
         <service android:name=".LanService" android:exported="false"
             android:stopWithTask="true" android:foregroundServiceType="connectedDevice" />
+        <service android:name=".ImageService" android:exported="false"
+            android:stopWithTask="true" android:process=":image" />
         <activity android:name=".MainActivity" android:exported="true"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize">

@@ -1,11 +1,11 @@
 #include "dense.h"
-#include "dense_lut.h"
-#include "third_party/iq_tables.h"
-#include "third_party/iq_more.h"
+#include "dense_tables.h"
 #include "engine.h"
 #include "delta.h"
 #include "kv_store.h"
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
 #include "vk_context.h"
 #include <bit>
 #include <cmath>
@@ -34,7 +34,7 @@ constexpr uint32_t basicCode[]={
 constexpr uint64_t stagingSize=16ull<<20;
 constexpr U scratchHeader=STELLA_TABLES_BEGIN;  // position, IDs and RoPE
 enum Operation:U { Embed,Norm,Quant,Linear,Rotate,Scores,Softmax,Values,Merge,
-                   Conv,UnitQK,Rates,Delta,GatedNorm,SplitQ };
+                   Conv,UnitQK,Rates,Delta,GatedNorm,SplitQ,Residual };
 struct Params {
     U src=0,dst=0,base=0,cols=0,rows=0,stride=0,aux=0,extra=0;
     U heads=0,kvHeads=0,capacity=0,batch=0;
@@ -68,9 +68,14 @@ inline void transposeTile(const byte *p,U *out) {
             auto group=p+144*b;
             std::memcpy(out+4*b,group,16);
             for(int k=0;k<8;k+=4) {
+#if defined(__aarch64__)
                 uint32x4x4_t codes;
                 for(int i=0;i<4;i++) codes.val[i]=vreinterpretq_u32_u8(vld1q_u8(group+16+32*i+4*k));
                 vst4q_u32(out+8+32*b+4*k,codes);
+#else
+                for(int i=0;i<4;i++) for(int j=0;j<4;j++)
+                    std::memcpy(out+8+32*b+4*(k+j)+i,group+16+32*i+4*(k+j),4);
+#endif
             }
         }
     }
@@ -80,6 +85,7 @@ inline void transposeTile(const byte *p,U *out) {
             std::memcpy(out+1+4*b,p+210*b+192,16);
         }
         for(int k=0;k<8;k+=4) {
+#if defined(__aarch64__)
             uint32x4x4_t lo0,lo1,high;
             for(int i=0;i<4;i++) {
                 auto group=p+210*(i/2)+4*k;
@@ -91,6 +97,16 @@ inline void transposeTile(const byte *p,U *out) {
             vst4q_u32(out+9+4*k,lo0);
             vst4q_u32(out+41+4*k,lo1);
             vst4q_u32(out+73+4*k,high);
+#else
+            for(int i=0;i<4;i++) for(int j=0;j<4;j++) {
+                auto group=p+210*(i/2)+4*(k+j);
+                auto low=group+64*(i&1);
+                int offset=4*(k+j)+i;
+                std::memcpy(out+9+offset,low,4);
+                std::memcpy(out+41+offset,low+32,4);
+                std::memcpy(out+73+offset,group+128+32*(i&1),4);
+            }
+#endif
         }
     }
 }
@@ -239,15 +255,7 @@ struct Pipelines {
     // Copy a single shared set of codebooks, never expand model weights.
     void uploadTables() {
         auto *dst=static_cast<U*>(io.memory.ptr);
-        std::memcpy(dst+STELLA_SIGNS,iq::ksigns_iq2xs,sizeof(iq::ksigns_iq2xs));
-        std::memcpy(dst+STELLA_NL,iq::kvalues_iq4nl,sizeof(iq::kvalues_iq4nl));
-        std::memcpy(dst+STELLA_FP4,iq::kvalues_fp4,sizeof(iq::kvalues_fp4));
-        std::memcpy(dst+STELLA_IQ3S,iq::iq3s_grid,sizeof(iq::iq3s_grid));
-        std::memcpy(dst+STELLA_IQ3XXS,iq::iq3xxs_grid,sizeof(iq::iq3xxs_grid));
-        std::memcpy(dst+STELLA_IQ2S,iq::iq2s_grid,sizeof(iq::iq2s_grid));
-        std::memcpy(dst+STELLA_IQ2XS,iq::iq2xs_grid,sizeof(iq::iq2xs_grid));
-        std::memcpy(dst+STELLA_IQ2XXS,iq::iq2xxs_grid,sizeof(iq::iq2xxs_grid));
-        std::memcpy(dst+STELLA_IQ1S,iq::iq1s_grid,sizeof(iq::iq1s_grid));
+        denseTables(dst);
         auto cmd=ctx.begin();
         VkBufferCopy copy{4*scratchHeader,4*scratchHeader,4*(STELLA_TABLES_END-scratchHeader)};
         vkCmdCopyBuffer(cmd,io.handle,scratch.handle,1,&copy);
@@ -391,6 +399,8 @@ struct OutputHead final:Projection,private Pipelines {
 
 struct Graph final:DenseGpu,private Pipelines {
     const Weights &w;
+    const int first,last;
+    const bool partition,suffix;
     U cap,maxBatch,committed=0;
 #ifdef STELLA_VK_TIMINGS
     VkQueryPool timings{};
@@ -406,8 +416,11 @@ struct Graph final:DenseGpu,private Pipelines {
         U n=0,end=0;
         bool final=false;
     };
-    Record one,many;
-    explicit Graph(const Weights &model,U context,U batch):w(model),cap(context),maxBatch(batch) {
+    Record one,many,projection;
+    explicit Graph(const Weights &model,U context,U batch,int cut,bool worker):
+        w(model),first(worker?cut:0),last(cut && !worker?cut:model.layers),
+        partition(cut!=0),suffix(worker),cap(context),maxBatch(batch) {
+        check(first>=0 && first<last && last<=w.layers && (!worker || cut>0),"Vulkan 分层范围无效");
         headWidth=w.head;interleaved=w.interleaved;gelu=w.gelu;rotWidth=w.rot;
     }
 #ifdef STELLA_VK_TIMINGS
@@ -420,8 +433,13 @@ struct Graph final:DenseGpu,private Pipelines {
 #endif
     uint64_t bytes() const override {return ctx.allocated;}
     std::string computePath() const override {
-        if(ctx.subgroup16) return "16 路子组";
-        return ctx.integerDot?"通用工作组 · INT8 点积":"通用工作组 · 基础整数";
+        std::string mode=ctx.subgroup16?"16 路子组":
+            ctx.integerDot?"通用工作组 · INT8 点积":"通用工作组 · 基础整数";
+#ifdef _WIN32
+        return std::string(ctx.caps.deviceName)+" · "+mode;
+#else
+        return mode;
+#endif
     }
     int activeContext() const override {return int(committed);}
     int maxContext() const override {return int(cap);}
@@ -431,28 +449,32 @@ struct Graph final:DenseGpu,private Pipelines {
         check(w.denseEligible && !w.experts && w.heads%w.kvHeads==0 &&
               w.vocabSize>0 && w.vocabSize<=1048576 && cap>0 && maxBatch<=16,
               "此模型的注意力或权重布局不适用于全层 Vulkan");
-        check(uint64_t(w.vocabSize)*4+4096<=stagingSize,"Vulkan 词表大小越界");
+        check(uint64_t(w.vocabSize)*4+4096<=stagingSize && uint64_t(w.dim)*maxBatch*4+4096<=stagingSize,
+              "Vulkan 暂存空间不足");
         Compute mode=basic?Compute::Basic:portable?Compute::Shared:Compute::Dense;
 #ifdef STELLA_VK_TIMINGS
         if(auto v=std::getenv("STELLA_GPU_PORTABLE")) mode=*v=='2'?Compute::Basic:Compute::Shared;
 #endif
         open(limit,mode);
+        limit=ctx.limit;
         auto &limits=ctx.caps.limits;
         uint64_t bufferRange=limits.maxStorageBufferRange;
         // KV uses one descriptor per layer. At the limit export the live
         // prefix to the CPU store using the normal cache migration path.
         cap=U(std::min({uint64_t(cap),bufferRange/(4*w.kvDim()),uint64_t(limits.maxComputeWorkGroupCount[0])*4}));
         check(cap>=64,"Vulkan 单个 KV 缓冲区空间不足");
-        layers.resize(w.layers);
-        shared.add(w.norm);
+        layers.resize(last-first);
+        if(!suffix) shared.add(w.norm);
 #ifdef STELLA_VK_TIMINGS
         if(std::getenv("STELLA_GPU_FORMATS")) shared.storage.size+=65536;
 #endif
         uint64_t need=shared.storage.size+stagingSize;
-        split(w.embed,embedding,need);
-        if(w.output.data!=w.embed.data) split(w.output,head,need);
-        for(int i=0;i<w.layers;i++) {
-            auto &b=layers[i];
+        if(!suffix) {
+            split(w.embed,embedding,need);
+            if(w.output.data!=w.embed.data) split(w.output,head,need);
+        }
+        for(int i=first;i<last;i++) {
+            auto &b=layers[i-first];
             w.blocks[i].shared([&](const Tensor &t){b.add(t);});
             need+=b.storage.size;
         }
@@ -478,12 +500,12 @@ struct Graph final:DenseGpu,private Pipelines {
         }
         packed=reserve(maxBatch*std::max({w.dim,w.qDim(),w.hidden,w.inner()})/32*10);
         partials=reserve(uint64_t(maxBatch)*w.qDim()*std::min(64u,(cap+63)/64));
-        output=reserve(w.vocabSize);
+        output=reserve(suffix?0:w.vocabSize);
         // Mobile drivers can also limit the score matrix independently of
         // a single KV buffer. Reduce the active horizon, not the conversation.
         const uint64_t scratchMax=std::min<uint64_t>(UINT32_MAX,bufferRange);
         const uint64_t scoreStep=4ull*maxBatch*w.heads;
-        const uint64_t cacheStep=4ull*w.kvDim()*(w.kvLayers+1);
+        const uint64_t cacheStep=4ull*w.kvDim()*((partition?last-first:w.kvLayers)+1);
         const uint64_t fixed=words*4+64;
         check(fixed<scratchMax && need+fixed<limit,"Vulkan 临时空间超过设备预算");
         cap=U(std::min({uint64_t(cap),(scratchMax-fixed)/scoreStep,(limit-need-fixed)/(cacheStep+scoreStep)}));
@@ -509,8 +531,8 @@ struct Graph final:DenseGpu,private Pipelines {
 #endif
         for(auto &b:layers)
             check(b.storage.size<=ctx.caps.limits.maxStorageBufferRange,"Vulkan 单层空间不足");
-        bindResources(U(1+w.layers+embedding.size()+head.size()));
-        uploadStatic(shared,&w.file);
+        bindResources(U(1+layers.size()+embedding.size()+head.size()));
+        if(!suffix) uploadStatic(shared,&w.file);
         for(auto pages:{&embedding,&head}) for(auto &page:*pages) uploadStatic(page.bank,&w.file);
         for(auto &b:layers) upload(b,&w.file);
         resizeCache(std::min(256u,cap),0);
@@ -527,8 +549,24 @@ struct Graph final:DenseGpu,private Pipelines {
             ptr[160+i]=std::bit_cast<U>(std::pow(w.localTheta,power)*(w.gelu?1.f:w.ropeScale)/factor);
         }
     }
-    VkCommandBuffer record(U n,U end,bool final);
-    void run(std::span<const int> tokens,int pos,float *logits) override;
+    VkCommandBuffer record(U n,U end,bool final,bool headOnly);
+    void execute(std::span<const int> ids,U n,int pos,const float *external,float *result,bool headOnly);
+    void run(std::span<const int> ids,int pos,float *logits) override {
+        check(!partition,"需要完整 Vulkan 图");
+        execute(ids,U(ids.size()),pos,nullptr,logits,false);
+    }
+    void front(std::span<const int> ids,int pos,float *rows) override {
+        check(partition && !suffix && rows,"需要 Vulkan 前段图");
+        execute(ids,U(ids.size()),pos,nullptr,rows,false);
+    }
+    void back(const float *rows,int count,int pos,float *result) override {
+        check(suffix && rows,"需要 Vulkan 后段图");
+        execute({},U(count),pos,rows,result,false);
+    }
+    void finishRow(const float *row,float *logits) override {
+        check(partition && !suffix && row && logits,"需要 Vulkan 输出图");
+        execute({},1,0,row,logits,true);
+    }
     void clear() override;
 };
 
@@ -536,7 +574,7 @@ struct Graph final:DenseGpu,private Pipelines {
 #include "dense_probe.inl"
 #endif
 
-VkCommandBuffer Graph::record(U n,U end,bool final) {
+VkCommandBuffer Graph::record(U n,U end,bool final,bool headOnly) {
     auto cmd=ctx.begin();
 #ifdef STELLA_VK_TIMINGS
     if(timings) {
@@ -547,6 +585,10 @@ VkCommandBuffer Graph::record(U n,U end,bool final) {
 #endif
     VkBufferCopy input{0,0,4*scratchHeader};
     vkCmdCopyBuffer(cmd,io.handle,scratch.handle,1,&input);
+    if(suffix || headOnly) {
+        VkBufferCopy hidden{4096,4ull*x,4ull*n*w.dim};
+        vkCmdCopyBuffer(cmd,io.handle,scratch.handle,1,&hidden);
+    }
     constexpr auto compute=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     constexpr auto read=VK_ACCESS_SHADER_READ_BIT,write=VK_ACCESS_SHADER_WRITE_BIT;
     sync(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT|compute,VK_ACCESS_TRANSFER_WRITE_BIT|write,compute,read|write);
@@ -597,18 +639,18 @@ VkCommandBuffer Graph::record(U n,U end,bool final) {
         barrier();
         quant(y,w.dim,count);
     };
-    for(const auto &page:embedding) {
+    if(!headOnly) for(const auto &page:embedding) {
         bind(page.bank);
         dispatch(Embed,{.dst=x,.base=page.bank.at(page.view),.cols=U(w.dim),.rows=U(page.view.rows),
                         .stride=U(w.embed.stride),.aux=page.start},(w.dim+255)/256,n,1,format(w.embed));
     }
     barrier();
-    for(int i=0;i<w.layers;i++) {
-        auto &b=layers[i];
+    for(int i=first;!headOnly && i<last;i++) {
+        auto &b=layers[i-first];
         auto &l=w.blocks[i];
         bind(b);
         window=w.local(i)?w.window:0;
-        normalize(b,l.attNorm,x,i?delta:0,n);
+        normalize(b,l.attNorm,x,i==first?0:delta,n);
         if(l.kvIndex<0) {
             const auto &a=l.linear;
             project(b,a.qkv,mixed,n);project(b,a.z,z,n);
@@ -686,14 +728,21 @@ VkCommandBuffer Graph::record(U n,U end,bool final) {
         post(l.postFfn);
     }
     if(final) {
-        bind(shared);
-        normalize(shared,w.norm,x+(n-1)*w.dim,delta+(n-1)*w.dim,1);
-        for(const auto &page:outputPages()) {
-            bind(page.bank);
-            project(page.bank,page.view,output+page.start,1,nullptr,w.logitsCap);
+        VkBufferCopy out{4ull*output,4096,4ull*w.vocabSize};
+        if(partition && !headOnly) {
+            U skip=suffix?(n-1)*w.dim:0;
+            U rows=suffix?1:n;
+            dispatch(Residual,{.src=x+skip,.cols=U(w.dim),.aux=delta+skip},(w.dim+63)/64,rows);
+            out={4ull*(x+skip),4096,4ull*rows*w.dim};
+        } else {
+            bind(shared);
+            normalize(shared,w.norm,x+(n-1)*w.dim,headOnly?0:delta+(n-1)*w.dim,1);
+            for(const auto &page:outputPages()) {
+                bind(page.bank);
+                project(page.bank,page.view,output+page.start,1,nullptr,w.logitsCap);
+            }
         }
         sync(cmd,compute,write,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferCopy out{4ull*output,4096,4ull*w.vocabSize};
         vkCmdCopyBuffer(cmd,scratch.handle,io.handle,1,&out);
         sync(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
              VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
@@ -702,8 +751,7 @@ VkCommandBuffer Graph::record(U n,U end,bool final) {
     return cmd;
 }
 
-void Graph::run(std::span<const int> tokens,int pos,float *logits) {
-    U n=U(tokens.size());
+void Graph::execute(std::span<const int> tokens,U n,int pos,const float *external,float *logits,bool headOnly) {
     check(n>0 && n<=maxBatch && pos>=0 && uint64_t(pos)+n<=cap,"Vulkan 输入范围无效");
     if(U(pos)+n>committed) {
         U next=std::max(U(pos)+n,committed+std::min(1024u,committed));
@@ -711,13 +759,14 @@ void Graph::run(std::span<const int> tokens,int pos,float *logits) {
     }
     auto *header=static_cast<U*>(io.memory.ptr);
     header[0]=pos;
-    for(size_t j=0;j<n;j++) {
+    if(external) std::memcpy(header+1024,external,4ull*n*w.dim);
+    else for(size_t j=0;j<n;j++) {
         check(tokens[j]>=0 && tokens[j]<w.vocabSize,"Vulkan token 超出词表");
         header[j+1]=tokens[j];
     }
     // Reuse recorded commands during decode. Only the indexed attention
     // grid grows, in blocks of 64 positions; the shader masks its tail.
-    auto &item=n==1?one:many;
+    auto &item=headOnly?projection:n==1?one:many;
 #ifdef STELLA_VK_TIMINGS
     if(timings && item.cmd) {
         vkFreeCommandBuffers(ctx.device,ctx.pool,1,&item.cmd);
@@ -728,7 +777,7 @@ void Graph::run(std::span<const int> tokens,int pos,float *logits) {
     if(!item.cmd || item.n!=n || item.end!=end || item.final!=bool(logits)) {
         if(item.cmd) vkFreeCommandBuffers(ctx.device,ctx.pool,1,&item.cmd);
         item={};
-        item={record(n,end,logits!=nullptr),n,end,logits!=nullptr};
+        item={record(n,end,logits!=nullptr,headOnly),n,end,logits!=nullptr};
     }
 #ifdef STELLA_VK_TIMINGS
     auto start=std::chrono::steady_clock::now();
@@ -752,11 +801,12 @@ void Graph::run(std::span<const int> tokens,int pos,float *logits) {
 #ifdef STELLA_VK_TIMINGS
         start=std::chrono::steady_clock::now();
 #endif
-        std::memcpy(logits,header+1024,size_t(w.vocabSize)*4);
+        size_t count=partition && !headOnly?size_t(suffix?1:n)*w.dim:size_t(w.vocabSize);
+        std::memcpy(logits,header+1024,count*4);
 #ifdef STELLA_VK_TIMINGS
         if(timings) printf("readback=%.3fms\n",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
 #endif
-        for(int i=0;i<w.vocabSize;i++) check(std::isfinite(logits[i]),"Vulkan 输出非有限值");
+        for(size_t i=0;i<count;i++) check(std::isfinite(logits[i]),"Vulkan 输出非有限值");
     }
 }
 
@@ -768,8 +818,8 @@ void Graph::resizeCache(U target,U keep) {
         *r={};
     }
     const size_t step=4ull*w.kvDim();
-    for(int i=0;i<w.layers;i++) {
-        auto &layer=layers[i];
+    for(int i=first;i<last;i++) {
+        auto &layer=layers[i-first];
         if(w.blocks[i].kvIndex<0) {
             if(!layer.kv.handle) {
                 layer.kv.size=4ull*(uint64_t(w.inner())*w.stateDim+uint64_t(w.channels())*(w.convWidth-1));
@@ -815,16 +865,16 @@ void Graph::exportPrefix(KvStore &kv,DeltaNet &state,int fullContext,int pos,con
     const size_t chunk=std::min<size_t>(pos,(io.size-4096)/(2*row));
     check(chunk>0,"GPU KV 行过大");
     std::vector<Half> dest(chunk*w.kvDim());
-    for(int l=0;l<w.layers;l++) {
+    for(int l=first;l<last;l++) {
         // No command using the old layer is submitted after export. Free
         // each finished device slice so RAM migration needs only one spare.
         auto releaseCache=[&] {
-            auto &b=layers[l].kv;
+            auto &b=layers[l-first].kv;
             vkDestroyBuffer(ctx.device,b.handle,nullptr);
             ctx.destroy(b.memory);
             b={};
         };
-        auto index=w.blocks[l].kvIndex;
+        auto index=w.blocks[l].kvIndex-first;
         if(index<0) {
             size_t offset=0;
             for(auto destState:{state.matrix(l),state.history(l)}) {
@@ -837,7 +887,7 @@ void Graph::exportPrefix(KvStore &kv,DeltaNet &state,int fullContext,int pos,con
                     sync(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
                     VkBufferCopy copy{offset,4096,n};
-                    vkCmdCopyBuffer(cmd,layers[l].kv.handle,io.handle,1,&copy);
+                    vkCmdCopyBuffer(cmd,layers[l-first].kv.handle,io.handle,1,&copy);
                     sync(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
                     finish(cmd);
@@ -855,7 +905,7 @@ void Graph::exportPrefix(KvStore &kv,DeltaNet &state,int fullContext,int pos,con
             sync(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                  VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
             VkBufferCopy copy{2*row*at,4096,2*row*n};
-            vkCmdCopyBuffer(cmd,layers[l].kv.handle,io.handle,1,&copy);
+            vkCmdCopyBuffer(cmd,layers[l-first].kv.handle,io.handle,1,&copy);
             sync(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
             finish(cmd);
@@ -890,7 +940,7 @@ void Graph::clear() {
          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
     finish(cmd);
     std::memset(io.memory.ptr,0,17*4);
-    std::memset(static_cast<byte*>(io.memory.ptr)+4096,0,size_t(w.vocabSize)*4);
+    std::memset(static_cast<byte*>(io.memory.ptr)+4096,0,4ull*std::max<U>(w.vocabSize,maxBatch*w.dim));
 }
 } // namespace
 
@@ -900,8 +950,9 @@ std::unique_ptr<Projection> vulkanHead(const Tensor &t,uint64_t budget,bool basi
     return result;
 }
 
-std::unique_ptr<DenseGpu> DenseGpu::create(const Weights &w,int context,int batch,uint64_t limit,bool portable,bool basic) {
-    auto graph=std::make_unique<Graph>(w,context,batch);
+std::unique_ptr<DenseGpu> DenseGpu::create(const Weights &w,int context,int batch,uint64_t limit,
+                                           bool portable,bool basic,int cut,bool suffix) {
+    auto graph=std::make_unique<Graph>(w,context,batch,cut,suffix);
     graph->init(limit,portable,basic);
     return graph;
 }

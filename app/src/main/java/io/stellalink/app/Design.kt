@@ -52,7 +52,7 @@ internal val palette: ColorScheme @Composable get() = MaterialTheme.colorScheme
 
 internal enum class Mark {
     Chat, Library, Device, History, New, Right, Down, Tune, Delete, Plus, Upload, Send, Stop,
-    Copy, Refresh, X, Write, Code, Explain, Lock, Check, Bolt, Back, Search, Download
+    Copy, Refresh, X, Write, Code, Explain, Lock, Check, Bolt, Back, Search, Download, Picture
 }
 
 @Composable internal fun Symbol(mark:Mark, color:Color=palette.onSurface, width:Dp=22.dp) {
@@ -72,6 +72,11 @@ internal enum class Mark {
         fun ring(x:Float,y:Float,r:Float) = drawCircle(color,r,Offset(x,y),style=style)
         scale(size.width/24f,pivot=Offset.Zero) {
             when(mark) {
+                Mark.Picture -> {
+                    rect(2f,3f,20f,18f,4f)
+                    ring(8f,9f,1.8f)
+                    line(3,17,8,13,12,17,17,11,22,16)
+                }
                 Mark.Chat -> {
                     val bubble=Path().apply {
                         moveTo(7f,19f); lineTo(4f,21f); lineTo(4f,16f)

@@ -1,0 +1,25 @@
+LIBRARY stable-diffusion.dll
+EXPORTS
+sd_ctx_opt_create
+sd_img_gen_opt_create
+sd_opt_set_int
+sd_opt_set_float
+sd_opt_set_string
+sd_opt_set_bool
+sd_opt_set_loras
+sd_opt_free
+sd_ctx_create
+sd_ctx_free
+sd_get_last_error
+sd_set_log_callback
+sd_ctx_set_progress_callback
+sd_ctx_set_file_access_callback
+sd_generate_image
+sd_result_free
+sd_result_get_image
+sd_result_get_image_count
+sd_tensor_type
+sd_tensor_rank
+sd_tensor_dim
+sd_tensor_byte_size
+sd_tensor_data

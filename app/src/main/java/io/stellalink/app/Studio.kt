@@ -17,8 +17,8 @@ import java.io.FileNotFoundException
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
-enum class Page { CHAT, MODELS, DEVICE }
-enum class Stage { IDLE, CHECKING, OPENING, INPUT, OUTPUT, LAN, CLOSING }
+enum class Page { CHAT, IMAGE, MODELS, DEVICE }
+enum class Stage { IDLE, CHECKING, OPENING, INPUT, OUTPUT, LAN, CLOSING, IMAGE }
 
 data class Metrics(
     val prompt:Int, val reused:Int, val generated:Int, val ttft:Double, val speed:Double,
@@ -43,13 +43,15 @@ data class Screen(
     val chat:Conversation=Conversation(),val metrics:Metrics?=null,val draft:String="",
     val processed:Int=0,val prompt:Int=0,val generated:Int=0,val speed:Double=0.0,
     val stopping:Boolean=false,val notice:String?=null,val probing:Boolean=false,val layer:Int=0,
-    val generationStart:Long=0, val browsing:Boolean=false, val allocation:Allocation?=null
+    val generationStart:Long=0, val browsing:Boolean=false, val allocation:Allocation?=null,
+    val layerStatus:String=""
 ) {
     val busy get()=stage!=Stage.IDLE
     val streaming get()=stage==Stage.INPUT || stage==Stage.OUTPUT
 }
 
 class Studio(private val app:Application) : AndroidViewModel(app) {
+    internal val pictures=Pictures(app)
     private val library=Library(app)
     private val work=Executors.newSingleThreadExecutor()
     private val data=MutableStateFlow(Screen(library.models(),library.config(),app.memory()))
@@ -63,6 +65,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
     internal val lan=LanAccess(app,::acceptRemote,::cancelRemote,
         library::lanKey,library::rotateLanKey,::invalidateLanKv)
     private var remoteJob:ApiCall?=null
+    private var activeWorker:LayerWorker?=null
     // Both ownership and native mutable state belong to the single work thread.
     // Retain only a small delivery flag, never the request/body/keys.
     private var kvOwner:KvOwner=KvOwner.None
@@ -88,6 +91,10 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
                         val result=runCatching {
                             val uri=task.uri.toUri()
                             check(!ModelTransfer.ownedPending(app,uri)) {"文件还在写入"}
+                            if(task.choice.image) {
+                                data.update {it.copy(memory=app.memory())}
+                                return@runCatching "生图权重已保存，按模型类型选择用途即可。"
+                            }
                             val model=library.inspect(uri,downloaded=true)
                             synchronized(this@Studio) {
                                 val current=data.value.catalog
@@ -148,6 +155,21 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         }
     }
     fun draft(text:String) {data.update {it.copy(draft=text)}}
+    @Synchronized fun drawPicture() {
+        if(data.value.busy) return
+        if(lan.state.value.enabled) {message("请先关闭局域网 API 或分层服务，再开始生图");return}
+        val draft=pictures.prepare() ?: return
+        submit(Stage.IMAGE) {
+            if(engine!=0L) closeEngine()
+            pictures.run(draft) {abort}
+        }
+    }
+    fun savePicture() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {pictures.save()}.onSuccess {message("已保存到相册 · Pictures/StellaLink")}
+                .onFailure {message("保存失败，请确认存储空间充足")}
+        }
+    }
 
     private fun explain(e:Throwable):String = when(e) {
         is SecurityException, is FileNotFoundException -> "文件已移动或读取授权失效，请重新导入本地模型"
@@ -207,6 +229,7 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
     fun remove(model:Model) {
         submit(Stage.CLOSING) {
             if(model.uri==data.value.loaded?.uri) closeEngine()
+            if(lan.state.value.layers) lan.stop()
             val next=data.value.catalog.filterNot{it.uri==model.uri}
             library.forget(model.uri)
             library.remember(next)
@@ -247,19 +270,30 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         library.withFile(model.uri) {file ->
             check(file.statSize==model.size) {"文件内容已改变，请重新导入"}
             check(!releaseOnFinish) {"已取消加载"}
-            engine=library.withScratch(plan.storageBytes>0L) { scratch ->
-                Native.open(file.fd,config.context,config.threads,plan.cacheMiB,plan.budget,config.gpu,
-                    scratch,plan.streaming,config.dotOnly,plan.gpuContext)
+            engine=if(config.engine==InferenceEngine.LLAMA)
+                Native.openLlama(file.fd,config.context,config.threads,plan.budget,model.chatKind.ordinal,
+                    config.llamaGpu && plan.gpuContext>0)
+            else library.withScratch(plan.storageBytes>0L) { scratch ->
+                val mode=if(config.gpu.fullGpu && plan.gpuContext==0) 0 else config.gpu
+                Native.open(file.fd,config.context,config.threads,plan.cacheMiB,plan.budget,mode,
+                    scratch,plan.streaming,config.dotOnly,plan.gpuContext,plan.gpuBytes)
             }
         }
-        val path=Native.backend(engine)
+        val path=Native.backend(engine)+if((config.llamaGpu || config.gpu.fullGpu) && plan.gpuContext==0)
+            " (回退原因 Vulkan 共享内存预算不足)" else ""
         data.update {s ->
             val same=s.chat.model==model.uri
             val notice=when {
+                config.engine==InferenceEngine.LLAMA -> when {
+                    path.startsWith("Vulkan") -> "已加载 llama.cpp · Vulkan"
+                    path.contains("回退原因") -> "llama.cpp 已使用 CPU · "+path.fallbackReason()
+                    else -> "已加载 llama.cpp · Arm CPU"
+                }
                 path.contains("回退原因") -> "已切回 CPU · "+path.fallbackReason()
                 selected.gpu!=config.gpu -> "已使用 CPU · "+(model.pathIssue(selected.gpu) ?: "可在此模型的推理设置里单独启用加速")
                 selected.context>model.maxContext -> "已按模型上限使用 ${config.context} token 上下文"
                 model.moe && plan.cacheMiB<selected.cacheMiB -> "专家缓存已按可用内存调至 ${plan.cacheMiB} MiB"
+                path.contains("+ CPU") -> "已启用 Vulkan 与 CPU 分层计算"+if(plan.storageBytes>0) "，KV 使用存储辅助" else ""
                 plan.gpuContext in 1 until config.context -> "GPU 缓存超出 ${plan.gpuContext} 个位置后转到 CPU，KV 使用"+
                     if(plan.storageBytes>0) "存储辅助" else "内存"
                 plan.gpuContext>0 && plan.storageBytes>0 -> "已启用全层 Vulkan，必要时可将 KV 转入存储"
@@ -284,8 +318,10 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         data.update {it.copy(catalog=list,loaded=if(active) edited else it.loaded)}
         if(active && old.requiresReload(now)) load(edited)
     }
-    private fun Config.requiresReload(other:Config) = threads!=other.threads || cacheMiB!=other.cacheMiB ||
-        dotOnly!=other.dotOnly || context!=other.context || kvMode!=other.kvMode || gpu!=other.gpu || (gpu.fullGpu && gpuKvLimit!=other.gpuKvLimit)
+    private fun Config.requiresReload(other:Config) = engine!=other.engine || llamaGpu!=other.llamaGpu ||
+        threads!=other.threads || cacheMiB!=other.cacheMiB ||
+        dotOnly!=other.dotOnly || context!=other.context || kvMode!=other.kvMode || gpu!=other.gpu ||
+        (gpu.fullGpu && (gpuKvLimit!=other.gpuKvLimit || gpuMiB!=other.gpuMiB))
 
     @Synchronized fun settings(config:Config) {
         val s=data.value
@@ -346,6 +382,48 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
         lan.start(model.apiName,port,tls)
     }
     fun stopLan()=lan.stop()
+    @Synchronized fun startLayers(model:Model,port:Int,preferGpu:Boolean) {
+        val s=data.value
+        if(s.busy || lan.state.value.enabled) return
+        if(!model.canServeLayers || s.catalog.none{it.uri==model.uri}) {
+            message("请先导入支持分层的 GGUF")
+            return
+        }
+        if(app.memory().heat>=PowerManager.THERMAL_STATUS_SEVERE) {message("请等手机降温后再开启");return}
+        val worker=LayerWorker(app,library,model,preferGpu,::beginLayers,::finishLayers,
+            {status,pos->data.update {it.copy(processed=pos,layerStatus=status)}},::message)
+        fun start()=lan.start(model.apiName,port,true,worker)
+        if(engine==0L) start()
+        else submit(Stage.CLOSING) {
+            closeEngine()
+            if(!abort && !releaseOnFinish) start()
+        }
+    }
+
+    @Synchronized private fun beginLayers(worker:LayerWorker,host:LanHost,version:Int):Config {
+        if(!lan.owns(host) || !host.validGeneration(version)) unavailable()
+        val s=data.value
+        if(s.busy || engine!=0L || remoteJob!=null || activeWorker!=null) occupied()
+        val model=s.catalog.firstOrNull {it.uri==worker.model.uri && it.size==worker.model.size} ?: unavailable()
+        // The layer protocol carries StellaLink hidden states and uses its KV
+        // planner, independently of the user's engine for local conversations.
+        val config=s.preferences(model).copy(engine=InferenceEngine.STELLA).forModel(model)
+        val mem=app.memory()
+        if(mem.low || mem.heat>=PowerManager.THERMAL_STATUS_SEVERE) unavailable()
+        abort=false;interrupted=null;releaseOnFinish=false
+        activeWorker=worker
+        data.update {it.copy(stage=Stage.LAN,processed=0,prompt=0,generated=0,stopping=false,
+            speed=0.0,layer=0,generationStart=SystemClock.elapsedRealtime(),layerStatus="正在核对协同模型")}
+        return config
+    }
+    @Synchronized private fun finishLayers(worker:LayerWorker) {
+        if(activeWorker!==worker) return
+        activeWorker=null
+        if(releaseOnFinish) lan.stop()
+        interrupted?.let{message(it)}
+        data.update {it.copy(processed=0,layerStatus="")}
+        idle()
+    }
     fun rotateLanKey():String=lan.rotateKey()
     private fun resetKv() {
         kvOwner=KvOwner.None
@@ -523,16 +601,24 @@ class Studio(private val app:Application) : AndroidViewModel(app) {
 
     @Synchronized fun stop() {
         abort=true
+        if(data.value.stage==Stage.IMAGE) {
+            data.update {it.copy(stopping=true)}
+            pictures.cancel()
+            return
+        }
+        activeWorker?.cancel()
         if(data.value.streaming || data.value.stage==Stage.LAN) data.update { it.copy(stopping=true) }
         Native.stop(engine)
     }
     @Synchronized fun pause(reason:String) {
+        if(data.value.stage==Stage.IMAGE) {stop();message(reason);return}
         if(!data.value.streaming && data.value.stage!=Stage.LAN) return
         interrupted=reason
         stop()
     }
     @Synchronized fun releaseForPressure() {
-        if(data.value.loaded==null && data.value.loading==null) return
+        if(data.value.stage==Stage.IMAGE) {pause("可用内存不足，已停止生图");return}
+        if(data.value.loaded==null && data.value.loading==null && activeWorker==null) return
         if(data.value.busy) {
             releaseOnFinish=true
             pause("可用内存不足，已停止生成并释放模型")

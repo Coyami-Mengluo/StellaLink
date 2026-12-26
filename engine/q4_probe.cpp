@@ -5,13 +5,21 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     try {
         stella::check(argc >= 2, "model.gguf [comma separated tokens] [output-prefix]");
+#ifdef _WIN32
+        int fd = _open(argv[1], _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+#else
         int fd = open(argv[1], O_RDONLY | O_CLOEXEC);
+#endif
         stella::check(fd >= 0, "Cannot open model");
         stella::q4::Layout w(fd, false);
         printf("LAYOUT layers=%d dim=%d always=%llu state=%llu PLErows=%d\n", w.layers, w.dim,
@@ -39,11 +47,15 @@ int main(int argc, char **argv) {
             if (flag == "reference")
                 opt.reference = true;
             else if (flag == "disk") {
+#ifdef _WIN32
+                opt.kvFd = 0; // Windows KvStore creates its own delete-on-close file.
+#else
                 char name[] = "/data/local/tmp/stella-q4-kv-XXXXXX";
                 scratch.fd = mkstemp(name);
                 stella::check(scratch.fd >= 0 && unlink(name) == 0,
                               "Cannot create anonymous Qwen4 scratch");
                 opt.kvFd = scratch.fd;
+#endif
             } else if (flag.starts_with("context="))
                 opt.context = std::stoi(flag.substr(8));
             else if (flag.starts_with("cache="))
@@ -56,18 +68,23 @@ int main(int argc, char **argv) {
         auto storage = [&](const std::string &label) {
             // Diagnostic only: make nonempty file-backed I/O observable before
             // reset, rather than relying solely on dirty page-cache accounting.
-            if (scratch.fd >= 0)
-                stella::check(fsync(scratch.fd) == 0, "Cannot flush diagnostic KV file");
             auto s = model.storageStats();
+            long long bytes = 0, blocks = 0;
+#ifndef _WIN32
             struct stat st{};
-            if (scratch.fd >= 0)
+            if (scratch.fd >= 0) {
+                stella::check(fsync(scratch.fd) == 0, "Cannot flush diagnostic KV file");
                 fstat(scratch.fd, &st);
+                bytes = st.st_size;
+                blocks = st.st_blocks;
+            }
+#endif
             printf("STORAGE step=%s disk=%d capacity=%llu allocated=%llu read_bytes=%llu "
                    "written_bytes=%llu reads=%llu writes=%llu file_size=%lld blocks=%lld\n",
                    label.c_str(), s.disk, (unsigned long long)s.capacity,
                    (unsigned long long)s.allocated, (unsigned long long)s.readBytes,
                    (unsigned long long)s.writtenBytes, (unsigned long long)s.reads,
-                   (unsigned long long)s.writes, (long long)st.st_size, (long long)st.st_blocks);
+                   (unsigned long long)s.writes, bytes, blocks);
         };
         storage("open");
         std::string output = argc > 3 && std::string(argv[3]) != "-" ? argv[3] : "";
@@ -152,11 +169,13 @@ int main(int argc, char **argv) {
                 model.backend().c_str());
             storage(step);
         }
+#ifndef _WIN32
         if (scratch.fd >= 0)
             stella::check(fsync(scratch.fd) == 0, "Cannot flush diagnostic KV file");
         rusage ru{};
         getrusage(RUSAGE_SELF, &ru);
         printf("RSS_KIB %ld\n", ru.ru_maxrss);
+#endif
         return 0;
     } catch (const std::exception &e) {
         fprintf(stderr, "ERROR %s\n", e.what());

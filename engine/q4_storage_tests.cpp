@@ -164,6 +164,16 @@ void testBoth(bool disk) {
         demand(stat.allocated == 0 && stat.readBytes == 0 && stat.writtenBytes == 0 &&
                    stat.reads == 0 && stat.writes == 0,
                "RAM falsely reports disk traffic");
+    for (int i = 1; i <= 2; i++)
+        writeRow(s, 1, i);
+    for (bool values : {false, true}) {
+        std::vector<Half> work;
+        const Half *prefix = s.prefix(1, values, 7, work);
+        for (int i = 0; i < 7; i++) {
+            auto want = row(1, i, Width, values ? 1 : 0);
+            demand(std::equal(want.begin(), want.end(), prefix + i * Width), "Prefix bits mismatch");
+        }
+    }
     s.reset();
     stat = s.stats();
     demand(stat.capacity == Capacity && stat.allocated == 0 && stat.writes == 0 &&
@@ -207,6 +217,9 @@ void testBounds() {
     reject([&] { s.putPool(0, -1, v.data()); }, "Negative pool position accepted");
     reject([&] { s.putPool(0, Context / Pool, v.data()); }, "End pool position accepted");
     reject([&] { s.pools(0, -1, 1, work); }, "Negative pool read accepted");
+    reject([&] { s.prefix(0, false, 0, work); }, "Empty KV prefix accepted");
+    reject([&] { s.prefix(0, true, Context + 1, work); }, "KV prefix overflow accepted");
+    reject([&] { s.prefix(Layers, true, 1, work); }, "Bad KV prefix layer accepted");
     reject([&] { s.pools(0, 0, -1, work); }, "Negative pool count accepted");
     reject([&] { s.pools(0, Context / Pool, 1, work); }, "End pool read accepted");
     reject([&] { s.pools(0, 1, std::numeric_limits<int>::max(), work); },
